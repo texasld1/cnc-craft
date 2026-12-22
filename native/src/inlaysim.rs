@@ -459,6 +459,31 @@ mod tests {
         assert_eq!((a.open, calc::thin_parts(&a, &t[2], 0.5, 0.3)), (1, 1));
     }
 
+    /// bent shapes ("Bend" window) carry their straight original: it must not get into the mirrored plug
+    #[test]
+    fn bent_artwork_fits_and_bending_the_pocket_marks_the_plug() {
+        use crate::warp;
+        let t = tools();
+        let bend = |l: &mut Vec<Value>, arch: f64| {
+            let mut sel = (0..l.len()).collect();
+            let (init, mut f) = warp::from_selection(l, &sel, &Default::default()).unwrap();
+            (f.o.kind, f.o.arch) = ("arch".into(), arch);
+            let d = warp::run(&init, &f, &|_| unreachable!()).ok().unwrap();
+            warp::apply(l, &mut sel, &mut 9, &init, &f, &d);
+        };
+        let mut p = project(artwork());
+        bend(p.shapes_mut(), 30.0);
+        assert!(p.beds[0].iter().any(|x| x["warp"].is_object()));
+        let f = run(&p, &settings(), &Texts::new("en"), &set(), 0, &(0..4).collect(), &t).unwrap();
+        assert!(f.fits(), "overlap {:.3} at {:?}", f.overlap, f.worst);
+        calc::build(&mut Editor::new(3), &mut p, &set(), &(0..4).collect(), None, &t).unwrap();
+        assert!(p.beds[1].iter().all(|x| x.get("warp").is_none()));
+        assert_eq!(calc::links(&p, &t)[0].state, calc::State::Ok);
+        bend(p.shapes_mut(), 60.0);
+        assert!(p.beds[0].iter().all(|x| calc::tag_of(x).is_some()));
+        assert_eq!(calc::links(&p, &t)[0].state, calc::State::Stale);
+    }
+
     #[test]
     fn link_notices_changes_and_undo_takes_both_beds_back() {
         let t = tools();
