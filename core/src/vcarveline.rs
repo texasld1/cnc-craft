@@ -1077,14 +1077,17 @@ pub fn center_paths(loops: &[Vec<P>], o: &VOptions, from: P, passes: &dyn Fn(f64
     let tan = jsmath::tan(half);
     let tip_r = o.tip_dia.max(0.0) / 2.0;
     let cone_h = ((o.tool_dia.max(o.tip_dia + 0.1) / 2.0 - tip_r) / tan).max(0.1);
-    let max_d = o.max_depth.min(cone_h);
+    let start = o.start.max(0.0);
+    let max_d = o.max_depth.min(start + cone_h);
     if !(max_d > 0.0) || o.outside {
         return None;
     }
+    // with a start depth (inlay plug) the edge itself lies that deep: as if the tip were narrower by so much
+    let edge_r = tip_r - start * tan;
     let (g, cells) = medial_axis(loops, tan)?;
     let g = tidy(g, tan);
     // ab diesem Abstand zum Rand ist die Tiefe begrenzt: flacher Boden
-    let r_flat = tip_r + max_d * tan;
+    let r_flat = edge_r + max_d * tan;
     let (mut g, above) = split_at(&g, r_flat);
     let part = {
         let up = Graph { nodes: g.nodes.clone(), edges: g.edges.iter().zip(&above).filter(|x| *x.1).map(|x| x.0.clone()).collect(), dots: vec![] };
@@ -1155,7 +1158,7 @@ pub fn center_paths(loops: &[Vec<P>], o: &VOptions, from: P, passes: &dyn Fn(f64
         floor = no_crumbs(floor);
     }
     // Abstand zum Rand -> Tiefe (über der Oberfläche positiv: dort ist der Strich schmaler als die Spitze)
-    let z_of = |p: &mut P3| p[2] = ((tip_r - p[2]) / tan).max(-max_d);
+    let z_of = |p: &mut P3| p[2] = ((edge_r - p[2]) / tan).max(-max_d);
     g.nodes.iter_mut().for_each(z_of);
     for e in &mut g.edges {
         e.pts.iter_mut().for_each(z_of);
@@ -1191,7 +1194,7 @@ pub fn center_paths(loops: &[Vec<P>], o: &VOptions, from: P, passes: &dyn Fn(f64
                 floor_runs(&floor, lz.max(-max_d), &mut runs, &mut pos);
             }
         }
-        out.passes.push(join(runs, back(lz), &near, tip_r, tan));
+        out.passes.push(join(runs, back(lz), &near, edge_r, tan));
         prev = lz;
     }
     Some(out)

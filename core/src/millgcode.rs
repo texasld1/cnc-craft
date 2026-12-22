@@ -719,6 +719,10 @@ pub struct Shape {
     /// Inlay-Stecker (vplug): Start-Tiefe (positiv)
     #[serde(default)]
     pub v_start: f64,
+    /// Inlay plug of the inlay wizard: "in" = artwork, "bound" = outline of the area to clear around it (the centre of the
+    /// end mill stays inside); empty = plug without clearing
+    #[serde(default)]
+    pub v_area: String,
     /// V-Carve: eine Bahn auf der Mittellinie, Tiefe nach Breite (vcarveline.rs); false = Ringe (vcarve.rs)
     #[serde(default)]
     pub v_center: bool,
@@ -780,6 +784,10 @@ impl Shape {
             (s.x, s.y, s.w, s.h) = (self.x + self.w, self.y + self.h, -self.w, -self.h);
         }
         s
+    }
+    /// an end mill clears the flat floor before the V-bit comes
+    fn clears_first(&self) -> bool {
+        self.mode == "vcarve" || self.mode == "vplug" && !self.v_area.is_empty()
     }
     fn start_of(&self) -> Start {
         if matches!(self.mode.as_str(), "face" | "vplug") || self.pin_mark.is_some() {
@@ -2135,18 +2143,47 @@ impl Gen<'_> {
         let Some(tool) = self.tool.filter(|t| t.cone && t.angle > 0.0) else {
             return self.wn("gcw.vNeedsVbit");
         };
-        let loops: Vec<Vec<P>> = list.iter().filter_map(|&k| closed_mm(&self.job.shapes[k])).collect();
+        let (bounds, art): (Vec<usize>, Vec<usize>) = list.iter().partition(|&&k| self.job.shapes[k].v_area == "bound");
+        let mut loops: Vec<Vec<P>> = art.iter().filter_map(|&k| closed_mm(&self.job.shapes[k])).collect();
         if loops.is_empty() {
             return;
         }
-        let flat_limit = clear.filter(|_| !plug).map(|r| r + CLEAR_OVERLAP);
-        let o = VOptions { angle: tool.angle, tip_dia: tool.tip_dia, tool_dia: tool.raw_diameter, max_depth: depth.abs(), start, step: VSTEP, outside: plug, outside_limit: None, flat_limit };
-        if center && !plug {
+        let bounds: Vec<Vec<P>> = bounds.iter().filter_map(|&k| closed_mm(&self.job.shapes[k])).collect();
+        // the outline is gone: nothing was cleared, only the walls are possible – say so
+        if bounds.is_empty() && art.iter().any(|&k| !self.job.shapes[k].v_area.is_empty()) {
+            self.wn("gcw.vNoBound");
+        }
+        let flat_limit = clear.filter(|_| !plug || !bounds.is_empty()).map(|r| r + CLEAR_OVERLAP);
+        let mut o = VOptions { angle: tool.angle, tip_dia: tool.tip_dia, tool_dia: tool.raw_diameter, max_depth: depth.abs(), start, step: VSTEP, outside: plug, outside_limit: None, flat_limit };
+        // plug along the centre line: the same area seen as a pocket with the artwork as islands. Its outer edge is moved far
+        // away, so that the runs along it can be told from the walls of the plug and left out
+        if center && plug && !bounds.is_empty() && flat_limit.is_some() {
+            const AWAY: f64 = 200.0;
+            let mut area = loops.clone();
+            area.extend(bounds.iter().flat_map(|b| grown(b, AWAY)));
+            let near: Vec<Vec<P>> = bounds.iter().flat_map(|b| grown(b, AWAY / 2.0)).collect();
+            let (feed, plunge, step) = (self.feed_xy, self.plunge, self.step_z);
+            let back = |z: f64| feed * ((CLEAR - z) / mx(1.0, plunge) + (CLEAR - z) / 1000.0 + 0.005);
+            let inner = VOptions { outside: false, ..o };
+            if let Some(mut c) = center_paths(&area, &inner, [0.0, 0.0], &|deepest| v_passes(deepest, step, 0.0), &back) {
+                for p in &mut c.passes {
+                    p.retain(|r| r.pts.first().is_some_and(|q| near.iter().any(|n| point_in_poly(q[0], q[1], n))));
+                }
+                return self.mill_center(&c, depth, 0.0, true);
+            }
+        }
+        // plug without an end mill: the V-bit clears the whole area, which is a pocket with the artwork as islands
+        if plug && flat_limit.is_none() && !bounds.is_empty() {
+            let d_flat = flat_reach(&o).0;
+            loops.extend(bounds.iter().flat_map(|b| grown(b, d_flat)));
+            o.outside = false;
+        }
+        if center && !o.outside {
             // so weit (mm) lohnt sich der Weg durch die eigene Rille statt Abheben, Hinfahren und wieder Eintauchen
             let (feed, plunge, step) = (self.feed_xy, self.plunge, self.step_z);
             let back = |z: f64| feed * ((CLEAR - z) / mx(1.0, plunge) + (CLEAR - z) / 1000.0 + 0.005);
-            if let Some(c) = center_paths(&loops, &o, [0.0, 0.0], &|deepest| v_passes(deepest, step, allow), &back) {
-                return self.mill_center(&c, depth, allow, flat_limit.is_some());
+            if let Some(c) = center_paths(&loops, &o, [0.0, 0.0], &|deepest| v_passes(deepest, step, if plug { 0.0 } else { allow }), &back) {
+                return self.mill_center(&c, depth, if plug { 0.0 } else { allow }, plug || flat_limit.is_some());
             }
         }
         let (paths, flat) = vcarve_paths(&loops, &o);
@@ -2242,16 +2279,28 @@ impl Gen<'_> {
     /// (`flat_reach`). Was er in Ecken und engen Stellen nicht erreicht, liegt höchstens seinen Radius von dieser Wand weg:
     /// das holt danach der Stichel (`flat_limit` in mill_vcarve). Tiefe = erlaubte Tiefe des V-Carve, Zustellung und
     /// Vorschub des Schaftfräsers. Konturen gerade/ungerade wie beim V-Carve (Buchstaben mit Löchern)
-    fn mill_vclear(&mut self, list: &[usize], depth: f64) {
+    /// Inlay plug: the same around the artwork, up to the outline of the area (`v_area`)
+    fn mill_vclear(&mut self, list: &[usize], depth: f64, start: f64) {
         let job = self.job;
         // ohne V-Stichel kein V-Carve (das meldet die Form selbst): dann auch nichts ausräumen
         let Some(v) = list.first().and_then(|&k| job.shapes[k].tool).map(|t| &job.tools[t]).filter(|t| t.cone && t.angle > 0.0) else {
             return;
         };
-        let o = VOptions { angle: v.angle, tip_dia: v.tip_dia, tool_dia: v.raw_diameter, max_depth: depth.abs(), start: 0.0, step: 0.12, outside: false, outside_limit: None, flat_limit: None };
+        let o = VOptions { angle: v.angle, tip_dia: v.tip_dia, tool_dia: v.raw_diameter, max_depth: depth.abs(), start, step: 0.12, outside: false, outside_limit: None, flat_limit: None };
         let (d_flat, max_d) = flat_reach(&o);
-        let loops: Vec<Vec<P>> = list.iter().filter_map(|&k| closed_mm(&job.shapes[k])).filter(|l| l.len() >= 3 && polygon_area(l).abs() > 1e-6).collect();
-        if !(max_d > 0.0) || loops.is_empty() {
+        let mut loops: Vec<Vec<P>> = Vec::new();
+        let mut bounded = false;
+        for &k in list {
+            let Some(l) = closed_mm(&job.shapes[k]).filter(|l| l.len() >= 3 && polygon_area(l).abs() > 1e-6) else { continue };
+            if job.shapes[k].v_area == "bound" {
+                bounded = true;
+                // so far out that the centre of the end mill runs up to the outline: no corner stays standing
+                loops.extend(grown(&l, self.tool_radius + d_flat));
+            } else {
+                loops.push(l);
+            }
+        }
+        if !(max_d > 0.0) || loops.is_empty() || job.shapes[list[0]].mode == "vplug" && !bounded {
             return;
         }
         // gerade Stufe = Fläche, die Konturen eine Stufe tiefer darin = Inseln
@@ -3045,6 +3094,11 @@ fn arc_points(s: &Shape) -> Vec<P> {
     pts
 }
 
+/// closed outline moved outwards by d (mm)
+fn grown(l: &[P], d: f64) -> Vec<Vec<P>> {
+    if d > 0.0 { offset_polygon(l, d, 0.01) } else { vec![l.to_vec()] }
+}
+
 /// geschlossene Form als Punkte in mm
 fn closed_mm(s: &Shape) -> Option<Vec<P>> {
     if s.kind == "circle" {
@@ -3392,7 +3446,7 @@ fn stage_groups(job: &Job, list: &[usize]) -> Vec<(Option<usize>, Vec<usize>)> {
         // V-Carve mit flachem Boden (Issue #30): der Schaftfräser räumt vor dem V-Stichel aus (Einträge ab 2 × shapes.len())
         let mut clears: Vec<(usize, Vec<usize>)> = Vec::new();
         for &k in &grp.1 {
-            if let Some(c) = job.shapes[k].v_clear_tool.filter(|_| job.shapes[k].mode == "vcarve") {
+            if let Some(c) = job.shapes[k].v_clear_tool.filter(|_| job.shapes[k].clears_first()) {
                 match clears.iter_mut().find(|x| x.0 == c) {
                     Some(x) => x.1.push(k + 2 * n),
                     None => clears.push((c, vec![k + 2 * n])),
@@ -3594,7 +3648,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                     .map(|&o| o - 2 * n_all)
                     .filter(|&o| {
                         let x = &job.shapes[o];
-                        x.depth == sh.depth && x.tool == sh.tool && x.v_clear_tool == sh.v_clear_tool && starts[o].start == starts[k].start && starts[o].stage == starts[k].stage
+                        x.mode == sh.mode && x.v_start == sh.v_start && x.depth == sh.depth && x.tool == sh.tool && x.v_clear_tool == sh.v_clear_tool && starts[o].start == starts[k].start && starts[o].stage == starts[k].stage
                     })
                     .collect();
                 clear_done.extend(same.iter().copied());
@@ -3615,7 +3669,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 g.cur_shape = k;
                 let line = format!("\n{}\n", g.c("gc.vclear", &[("n", form_counter.to_string()), ("k", same.len().to_string())]));
                 g.push(&line);
-                g.mill_vclear(&same, sh.depth);
+                g.mill_vclear(&same, sh.depth, sh.v_start);
                 break 'shape;
             }
             // ---- Restmaterial einer Form: Werte des Werkzeugs (kein Material-Profil), dann nur die Stellen, die fehlen ----
@@ -3812,7 +3866,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 }
                 let line = format!("\n{}\n", g.c(if mode == "vplug" { "gc.vplug" } else { "gc.vcarve" }, &[("n", form_counter.to_string()), ("k", same.len().to_string())]));
                 g.push(&line);
-                let clear = shape.v_clear_tool.filter(|_| mode == "vcarve").map(|t| job.tools[t].diameter / 2.0);
+                let clear = shape.v_clear_tool.filter(|_| shape.clears_first()).map(|t| job.tools[t].diameter / 2.0);
                 g.mill_vcarve(&same, mode == "vplug", shape.depth, shape.v_start, shape.v_center, shape.finish_allow, clear);
                 break 'shape;
             }

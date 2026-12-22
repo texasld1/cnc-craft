@@ -8,6 +8,7 @@
 //!  - `{"gen": "gear", "set": …, "w": 110, "x": 25, "y": 95}`  Generator aufs Bett, Breite und linke untere Ecke in mm
 //!  - `{"open": "boxgen", "set": …, "view3d": true, "opened": true, "explode": 0.4, "mat": "oak"}`  Fenster eines Generators,
 //!    `"scroll": 600` rollt die Felder links nach unten
+//!  - `{"inlay": 1, "set": {"depth": 3.8}, "make": true}` Inlay-Assistent mit allen Formen, Schritt 0 … 2; `make`: gleich erzeugen, `"show": "m"` dann diese Teile zeigen
 //!  - `{"bed": "mill"}` neues Bett dieser Art und dorthin, `{"bed": 1}` zurück zu Bett 1
 //!  - `{"nodes": "mandalaSet"}`, `{"wiring": {"board": …, "comp": …}}`, `{"material": "slate"}`, `{"image": "bild.png"}`, `{"relief": "tiefe.tif"}` (Fenster Relief),
 //!    `{"colors": "mug", "set": {"n": 5, "stacked": true, "apart": true}, "insert": true}` Bild farbig nachzeichnen,
@@ -57,6 +58,8 @@ impl App {
         } else if let Some(v) = s["tabLine"].as_array().map(|a| a.iter().filter_map(Value::as_f64).map(|v| v * crate::project::MM_TO_PX).collect::<Vec<_>>()).filter(|v| v.len() == 4) {
             crate::tabtool::set_on(true);
             self.tab_line([v[0], v[1]], [v[2], v[3]], 1.0);
+        } else if let Some(step) = s["inlay"].as_u64() {
+            self.look_inlay(step as usize, s);
         } else if let Some(t) = text("tool") {
             self.mcp_call(t, &s["args"])?;
         } else if let Some(g) = text("gen") {

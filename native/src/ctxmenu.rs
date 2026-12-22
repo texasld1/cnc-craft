@@ -83,6 +83,12 @@ impl App {
             let items = vec![self.it("nat.pat.source", "patternSource", None, false), self.it("nat.pat.all", "patternAll", None, false), self.it("nat.pat.free", "patternFree", None, false)];
             out.splice(0..0, [Entry::Sub(self.tx.t("nat.pat.title"), items, false), Entry::Sep]);
         }
+        // piece of a linked inlay (inlay.rs)
+        if self.inlay_selected().is_some() {
+            let mut items: Vec<Entry> = crate::inlay::ACTIONS.iter().map(|(k, what)| Entry::Item(self.tx.t(k), format!("inlay:{what}").into(), None, false)).collect();
+            items.push(self.it("inlay.a.list", "inlayList", None, false));
+            out.splice(0..0, [Entry::Sub(self.tx.t("inlay.joined"), items, false), Entry::Sep]);
+        }
         // Lauf eines Generators in der Auswahl: zuerst „Mit Generator bearbeiten“ (genedit.rs)
         if self.gen_run_selected() {
             out.splice(0..0, [self.it("gen.edit", "editGenerator", None, false), Entry::Sep]);

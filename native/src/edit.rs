@@ -1013,6 +1013,8 @@ fn copies_of(list: &[Value], seed: &mut u64, dx: f64, dy: f64) -> Vec<Value> {
             let mut c = s.clone();
             if let Some(o) = c.as_object_mut() {
                 o.insert("id".into(), new_id(seed).into());
+                // a copy is not part of the linked inlay
+                o.shift_remove("inlay");
                 if let Some(g) = o.get("groupId").and_then(|g| g.as_str()).map(String::from) {
                     let ng = match groups.iter().find(|(k, _)| *k == g) {
                         Some((_, v)) => v.clone(),

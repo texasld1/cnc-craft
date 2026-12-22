@@ -65,6 +65,11 @@ pub fn fresh(list: &[Value], seed: &mut u64) -> Vec<Value> {
             let mut c = s.clone();
             let id = map.get(text(s, "id")).cloned().unwrap_or_else(|| crate::edit::new_id(seed));
             c["id"] = json!(id);
+            // an inserted inlay stays linked, but not with the one of this project
+            let g = s.get("inlay").map_or("", |g| text(g, "id"));
+            if !g.is_empty() {
+                c["inlay"]["id"] = json!(own("inlay-", g, seed));
+            }
             let g = text(s, "groupId");
             if !g.is_empty() {
                 c["groupId"] = json!(own("grp-", g, seed));

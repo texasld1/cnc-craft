@@ -529,7 +529,9 @@ impl Lib<'_> {
     /// V-Carve mit flachem Boden (Issue #30): Werkzeug, das den Boden vorher ausräumt – nur bei V-Carve und nur ein Fräser
     /// mit flacher Stirn (Schaft-, Torus-, Planfräser; ohne Art zählt er als Schaftfräser), nicht das eigene Werkzeug
     pub(crate) fn v_clear(&self, s: &Value) -> Option<usize> {
-        if mode_of(s).as_str() != Some("vcarve") {
+        // an inlay plug only with the outline of the area around it (inlay wizard)
+        let mode = mode_of(s);
+        if !(mode.as_str() == Some("vcarve") || mode.as_str() == Some("vplug") && s_of(s, "vArea").is_some_and(|a| !a.is_empty())) {
             return None;
         }
         let (c, own) = (self.get(get(s, "vClearToolId"))?, self.for_shape(s)?);
@@ -954,8 +956,12 @@ pub fn run(a: &Value) -> Result<Value, String> {
             0.0
         };
         o.insert("vStart".into(), n(v_start, &mut ok));
+        if let Some(a) = s_of(s, "vArea").filter(|a| mode == "vplug" && !a.is_empty()) {
+            o.insert("vArea".into(), json!(a));
+        }
         // V-Carve auf der Mittellinie (vcarveline.rs): nur dazuschreiben, wenn es eingeschaltet ist
-        if mode == "vcarve" && get(s, "vCenter") == Some(&Value::Bool(true)) {
+        let plug = mode == "vplug" && s_of(s, "vArea").is_some_and(|a| !a.is_empty());
+        if (mode == "vcarve" || plug) && get(s, "vCenter") == Some(&Value::Bool(true)) {
             o.insert("vCenter".into(), json!(true));
         }
         // Starthöhe (startheight.rs): nur dazuschreiben, wenn die Form eine hat

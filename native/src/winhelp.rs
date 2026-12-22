@@ -36,6 +36,7 @@ const WINDOWS: &[(&str, &str)] = &[
     // Bearbeitungen
     ("ops-assign", "mill"),
     ("inlay-dlg", "vcarve"),
+    ("inlay-list", "vcarve"),
     ("photo-vcarve", "vcarve"),
     ("native-ridge", "vcarve"),
     ("native-moulding", "vcarve"),

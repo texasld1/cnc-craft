@@ -397,7 +397,12 @@ pub fn vcarve_paths(loops: &[Vec<P>], o: &VOptions) -> (Vec<VPath>, bool) {
     let mut paths: Vec<VPath> = Vec::new();
     let mut flat = false;
     let mut d = tip_r + step * 0.5;
-    let d_end = if o.outside { mn(d_flat, o.outside_limit.unwrap_or(d_flat)) } else { o.flat_limit.map_or(f64::INFINITY, |l| d_flat + mx(0.0, l)) };
+    // outside with flat_limit: an inlay plug whose surroundings the end mill has cleared – same corners left over as in a pocket
+    let d_end = match o.flat_limit {
+        Some(l) => d_flat + mx(0.0, l),
+        None if o.outside => mn(d_flat, o.outside_limit.unwrap_or(d_flat)),
+        None => f64::INFINITY,
+    };
     let mut guard = 0;
     // Ring im Abstand d: Konturen in die Fläche hinein verschoben und auf das Stück gekürzt, das d von allen Konturen weg ist
     let ring_at = |d: f64| -> Vec<Piece> {
@@ -431,7 +436,7 @@ pub fn vcarve_paths(loops: &[Vec<P>], o: &VOptions) -> (Vec<VPath>, bool) {
         chain(clipped)
     };
     // flacher Boden schon mit dem Schaftfräser ausgeräumt: Ränder seiner Zone (Abstand d_flat + Radius)
-    let reach = o.flat_limit.filter(|_| !o.outside).map(|l| {
+    let reach = o.flat_limit.map(|l| {
         let zone: Vec<(Vec<P>, bool)> = ring_at(d_flat + mx(0.0, l - CLEAR_OVERLAP)).into_iter().map(|k| (k.pts, k.closed)).collect();
         Reach::new(&zone, mx(0.0, l - 2.0 * CLEAR_OVERLAP))
     });

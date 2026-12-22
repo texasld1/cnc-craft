@@ -993,7 +993,7 @@ impl App {
             }
         });
         // V-Carve mit flachem Boden (Issue #30): nur wenn alle gewählten Formen V-Carve sind
-        let all_vcarve = !sel.is_empty() && sel.iter().all(|s| s.get("millingMode").and_then(Value::as_str) == Some("vcarve"));
+        let all_vcarve = !sel.is_empty() && sel.iter().all(|s| s.get("millingMode").and_then(Value::as_str) == Some("vcarve") || !libdata::text(s, "vArea").is_empty());
         let clear_value = all_vcarve.then(|| {
             let ids: BTreeSet<Option<usize>> = sel.iter().map(|s| pos(s.get("vClearToolId"))).collect();
             if ids.len() > 1 {
@@ -1106,6 +1106,14 @@ impl App {
                     }
                 }
             });
+        }
+        // piece of a linked inlay: its state, a click opens the list of its toolpaths
+        if let Some((state, c)) = self.inlay_state() {
+            ui.add_space(4.0);
+            let t = egui::RichText::new(format!("{}: {state}", self.tx.t("inlay.link"))).font(theme::font(10.4, W::Semi)).color(c);
+            if ui.add(egui::Button::new(t).min_size(egui::vec2(ui.available_width(), 26.0))).on_hover_text(self.tx.t("inlay.a.list")).clicked() {
+                self.inlay_command("inlayList");
+            }
         }
         // Inlay: eigenes Fenster (inlay.rs)
         if set_mode.as_deref() == Some("inlay") {

@@ -1098,6 +1098,16 @@ impl Job<'_> {
         }
         made.gcode = g;
         made.warnings.extend(left_note);
+        // linked inlay: do both pieces still fit each other?
+        if mill && !step2 {
+            for l in crate::inlaycalc::links(p, &tools.items).iter().filter(|l| l.female == p.active || l.male == p.active) {
+                match l.state {
+                    crate::inlaycalc::State::Ok => {}
+                    crate::inlaycalc::State::Stale => made.warnings.push(self.t("gcw.inlayStale")),
+                    crate::inlaycalc::State::Edited => made.warnings.push(self.t("gcw.inlayEdited")),
+                }
+            }
+        }
         if for_laser > 0 {
             made.notes.push(tp(self.tx, "lst.later", &[("n", for_laser.to_string())]));
         }
