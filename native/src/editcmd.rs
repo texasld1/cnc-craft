@@ -584,13 +584,13 @@ pub fn effective_direction(s: &Value, machine: &str) -> (bool, bool, bool) {
     }
     // auf der Linie mit Gleich-/Gegenlauf: wie außen (millgcode.rs, Issue #35)
     if machine == "mill" && mode == "on-line" {
-        if let Some(md @ ("climb" | "conventional")) = s.get("millDir").and_then(|v| v.as_str()) {
-            ccw = md == "conventional";
+        if let Some(md @ ("climb" | "conventional" | "both")) = s.get("millDir").and_then(|v| v.as_str()) {
+            ccw = md != "climb"; // "both" starts conventional
         }
     }
     if machine == "mill" && side {
         ccw = match s.get("millDir").and_then(|v| v.as_str()) {
-            Some(md @ ("climb" | "conventional")) => (mode == "inside") == (md == "climb"),
+            Some(md @ ("climb" | "conventional" | "both")) => (mode == "inside") == (md == "climb"),
             _ if ty(s) == "circle" => false, // Vollkreis ohne Vorgabe: immer G2
             _ => mode == "outside",
         };

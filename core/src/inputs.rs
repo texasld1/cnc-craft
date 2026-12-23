@@ -618,11 +618,12 @@ pub fn fields_for(tool: &str) -> Value {
     }
 }
 
-/// Fräsrichtung aus Einstellung oder Projektdatei: "climb", "conventional" oder "" (wie bisher)
+/// Fräsrichtung aus Einstellung oder Projektdatei: "climb", "conventional", "both" oder "" (wie bisher)
 pub fn clean_mill_dir(v: &Value) -> &'static str {
     match v.as_str() {
         Some("climb") => "climb",
         Some("conventional") => "conventional",
+        Some("both") => "both",
         _ => "",
     }
 }
@@ -829,6 +830,7 @@ mod tests {
         assert_eq!(fields_for("select"), Value::Null);
         assert_eq!(clean_mill_dir(&json!("climb")), "climb");
         assert_eq!(clean_mill_dir(&json!("conventional")), "conventional");
+        assert_eq!(clean_mill_dir(&json!("both")), "both");
         for v in [json!("Climb"), json!(1), Value::Null, json!({ "x": 1 })] {
             assert_eq!(clean_mill_dir(&v), "");
         }

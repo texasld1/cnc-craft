@@ -80,6 +80,8 @@ pub struct Input {
     pub bed: [f64; 2],
     /// connected to a machine that has not been homed: it does not know where its ends are
     pub lost: bool,
+    /// shapes that are milled there and back: the way back cuts nothing on purpose
+    pub back: bool,
     /// der G-Code kommt aus der Zeichnung: die Werkzeuge je Abschnitt sind sicher bekannt
     pub own: bool,
     /// Hinweise aus der Rechnung (übersetzt) und die der Spannmutter (stehen auch in `warnings`)
@@ -417,7 +419,7 @@ pub fn run(i: &Input, stop: &AtomicBool, done: &AtomicU32) -> Option<Report> {
                 }
                 let mut notes: Vec<Note> = idle.iter().map(|k| key("jc.air.tool", vec![("tool", tool_name(setup.tools.get(*k).and_then(Option::as_ref)))])).collect();
                 let (share, len) = air_share(p);
-                if share > 0.35 && len > 1000.0 {
+                if share > (if i.back { 0.7 } else { 0.35 }) && len > 1000.0 {
                     notes.push(key("jc.air.share", vec![("p", js_num((share * 100.0).round())), ("m", mm(len / 1000.0))]));
                 }
                 items.push(item("air", State::Warn, notes));
@@ -454,6 +456,7 @@ mod tests {
             rot: None,
             bed: [300.0, 200.0],
             lost: false,
+            back: false,
             own: true,
             warnings: vec![],
             nut: vec![],

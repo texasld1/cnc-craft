@@ -308,6 +308,7 @@ fn extra_ops(s: &Value) -> Vec<Op> {
                 mill_dir: match s_of(o, "millDir") {
                     Some("climb") => Some("climb"),
                     Some("conventional") => Some("conventional"),
+                    Some("both") => Some("both"),
                     _ => None,
                 },
                 thread,
@@ -903,7 +904,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
         o.insert("depth".into(), n(depth, &mut ok));
         o.insert(
             "millDir".into(),
-            json!(s_of(s, "millDir").filter(|d| matches!(*d, "climb" | "conventional")).unwrap_or("")),
+            json!(s_of(s, "millDir").filter(|d| matches!(*d, "climb" | "conventional" | "both")).unwrap_or("")),
         );
         o.insert(
             "cut".into(),
@@ -1411,7 +1412,7 @@ mod tests {
         let o: crate::gcodelint::LintOptions = serde_json::from_value(json!({ "kind": "mill" })).unwrap();
         for s in shapes {
             for bit in [json!({ "diameter": 12, "cornerR": 3, "tipDia": 0 }), json!({ "diameter": 12, "cornerR": 6.6, "tipDia": 0 }), json!({ "diameter": 12.7, "cornerR": 6.35, "roundH": 4, "tipDia": 0 })] {
-                for dir in ["", "climb", "conventional"] {
+                for dir in ["", "climb", "conventional", "both"] {
                     let mut a = round_args(s.clone(), bit.clone());
                     a["shapes"][0]["ops"][0]["millDir"] = json!(dir);
                     let out = generated(&run(&a).unwrap());

@@ -2116,6 +2116,7 @@ mod tests {
             rot: None,
             bed: p.bed,
             lost: false,
+            back: false,
             own: true,
             deep: String::new(),
             knife: String::new(),

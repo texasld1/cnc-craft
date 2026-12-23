@@ -66,6 +66,8 @@ pub struct Set {
     pub m_cut: String,
     /// end mill for cutting out; empty = the clearing bit of the plug
     pub cut_tool: String,
+    /// direction of the cut-out: "" | "climb" | "conventional" | "both"
+    pub cut_dir: String,
     /// what holds the piece at the end: "through" = nothing, `over` mm into the spoilboard; "skin" = `skin` mm stay; "tabs"
     pub hold: String,
     pub over: f64,
@@ -77,7 +79,7 @@ impl Default for Set {
             fw: 300.0, fh: 200.0, ft: 19.05, fx: 0.0, fy: 0.0, f_place: String::new(), f_off: [0.0; 2], depth: 3.81, gap: 0.508, clear: 1.016, clear_tool: String::new(), clear_tool2: String::new(), v_tool: String::new(),
             mw: 0.0, mh: 0.0, mt: 12.7, margin: 12.7, sides: [12.7; 4], area: "min".into(), place: "center".into(),
             same_v: true, same_clear: true, m_v_tool: String::new(), m_clear_tool: String::new(), m_clear_tool2: String::new(), cutout: true,
-            f_cut: String::new(), f_rect: [0.0; 3], m_cut: String::new(), cut_tool: String::new(), hold: "through".into(), over: 0.254, skin: 0.508,
+            f_cut: String::new(), f_rect: [0.0; 3], m_cut: String::new(), cut_tool: String::new(), cut_dir: String::new(), hold: "through".into(), over: 0.254, skin: 0.508,
         }
     }
 }
@@ -373,6 +375,10 @@ fn cut_values(s: &mut Value, set: &Set, thick: f64, id: &str) {
     put(s, "millingMode", json!("outside"));
     put(s, "millingDepth", json!(-(thick + if set.hold == "skin" { 0.0 } else { set.over.max(0.0) })));
     set_tool(s, "toolId", bit);
+    match crate::inputs::clean_mill_dir(&json!(set.cut_dir)) {
+        "" => drop_keys(s, &["millDir"]),
+        d => put(s, "millDir", json!(d)),
+    }
     match set.hold.as_str() {
         "skin" => put(s, "skinH", json!(set.skin)),
         "tabs" => {
@@ -392,7 +398,7 @@ pub fn female_cut(bed: &mut Vec<Value>, set: &Set, art: &Art, id: &str, seed: &m
     bed.retain(|s| !(mine(s) && !own(s)));
     for s in bed.iter_mut().filter(|s| mine(s) && id_of(s) != set.f_cut) {
         let was = s["inlay"]["own"].clone();
-        drop_keys(s, &["inlay", "millingMode", "millingDepth", "toolId", "cutData", "stepCut"]);
+        drop_keys(s, &["inlay", "millingMode", "millingDepth", "toolId", "millDir", "cutData", "stepCut"]);
         drop_keys(s, &HOLD_KEYS);
         for (k, v) in was.as_object().into_iter().flatten() {
             put(s, k, v.clone());
@@ -409,7 +415,7 @@ pub fn female_cut(bed: &mut Vec<Value>, set: &Set, art: &Art, id: &str, seed: &m
         bed.push(s);
     } else if let Some(s) = bed.iter_mut().find(|s| !set.f_cut.is_empty() && id_of(s) == set.f_cut && usable(s)) {
         let was = s.pointer("/inlay/own").cloned().unwrap_or_else(|| {
-            let keys = ["millingMode", "millingDepth", "toolId", "cutData", "stepCut"].iter().chain(&HOLD_KEYS).chain(&OTHER_KEYS);
+            let keys = ["millingMode", "millingDepth", "toolId", "millDir", "cutData", "stepCut"].iter().chain(&HOLD_KEYS).chain(&OTHER_KEYS);
             Value::Object(keys.filter_map(|k| Some((k.to_string(), s.get(*k)?.clone()))).collect())
         });
         cut_values(s, set, set.ft, id);
@@ -1115,6 +1121,10 @@ pub fn taken_over(p: &Project, l: &Link) -> Set {
         }
         set.clear_tool = libdata::text(s, "vClearToolId").to_string();
         set.clear_tool2 = libdata::text(s, "vClearToolId2").to_string();
+    }
+    // a direction chosen at a cut-out by hand stays
+    if let Some(d) = parts(p, l.female, &l.id, "c").into_iter().chain(parts(p, l.male, &l.id, "c")).map(|s| libdata::text(s, "millDir")).find(|d| *d != set.cut_dir) {
+        set.cut_dir = d.to_string();
     }
     // the outline for the cut-out was deleted
     if !matches!(set.f_cut.as_str(), "" | "rect") && !p.beds[l.female].iter().any(|s| id_of(s) == set.f_cut) {

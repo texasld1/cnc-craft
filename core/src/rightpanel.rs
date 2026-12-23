@@ -119,6 +119,7 @@ const TPL: &str = r#"
                 <option value="" data-i18n="rp.millDir.default">{t:rp.millDir.default}</option>
                 <option value="climb" data-i18n="rp.millDir.climb">{t:rp.millDir.climb}</option>
                 <option value="conventional" data-i18n="rp.millDir.conventional">{t:rp.millDir.conventional}</option>
+                <option value="both" data-i18n="rp.millDir.both">{t:rp.millDir.both}</option>
               </select>
             </div>
             <label class="prop-row" style="cursor:pointer;" {tip:rp.leadTip}>{T:rp.leadIn}<input type="checkbox" id="dim-lead-in" style="width:auto;"></label>

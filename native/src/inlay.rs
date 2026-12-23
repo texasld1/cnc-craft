@@ -541,6 +541,14 @@ fn cut_card(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value], male: b
         if let Some(id) = bit_row(ui, if male { "inlay-cut-m" } else { "inlay-cut-f" }, &tx.t("inlay.cutBit"), tools, &bit, &calc::is_flat, &tx.t("inlay.cutNoBit"), "") {
             w.set.cut_tool = id;
         }
+        ui.label(RichText::new(tx.t("rp.millDir")).font(theme::font(9.6, W::Regular)).color(MUTED)).on_hover_text(tx.t("rp.millDirTip"));
+        let dirs: Vec<(String, String)> = [("", "default"), ("climb", "climb"), ("conventional", "conventional"), ("both", "both")].map(|(k, t)| (k.to_string(), tx.t(&format!("rp.millDir.{t}")))).into();
+        if let Some(v) = rpanel::combo(ui, if male { "inlay-dir-m" } else { "inlay-dir-f" }, &w.set.cut_dir, &dirs, ui.available_width() - 4.0, true) {
+            w.set.cut_dir = v;
+        }
+        if w.set.cut_dir == "both" {
+            small(ui, &tx.t("rp.millDirBoth"));
+        }
         ui.label(RichText::new(tx.t("inlay.hold")).font(theme::font(9.6, W::Regular)).color(MUTED));
         let opts: Vec<(String, String)> = ["through", "skin", "tabs"].iter().map(|k| (k.to_string(), tx.t(&format!("inlay.hold.{k}")))).collect();
         if let Some(v) = rpanel::combo(ui, if male { "inlay-hold-m" } else { "inlay-hold-f" }, &w.set.hold, &opts, ui.available_width() - 4.0, true) {

@@ -635,9 +635,12 @@ pub struct Shape {
     pub mode: String,
     /// Frästiefe (negativ)
     pub depth: f64,
-    /// "" | "climb" | "conventional"
+    /// "" | "climb" | "conventional" | "both" (there and back at the same depth, see `there_and_back`)
     #[serde(default)]
     pub mill_dir: String,
+    /// after every pass on the final size the same path once more in the other direction (made from `mill_dir` "both")
+    #[serde(skip)]
+    pub mill_back: bool,
     #[serde(default)]
     pub cut: Option<Cut>,
     #[serde(default)]
@@ -958,6 +961,8 @@ struct Gen<'a> {
     skin_ignored: usize,
     /// die laufende offene Linie wird hin und her gefräst (Shape::both_ways)
     both_ways: bool,
+    /// at the end of a pass the same path back, at the same depth (Shape::mill_back). Off while an allowance is left standing
+    back: bool,
     /// Schleppmesser: wohin die Schneide gerade zeigt
     blade: P,
 }
@@ -1177,6 +1182,16 @@ fn reversed_keep_first(l: &[P]) -> Vec<P> {
         out.extend(l[1..].iter().rev());
     }
     out
+}
+
+/// Direction "both": conventional first, then back along the same path as climb. Where no path of its own runs along a wall (drilling,
+/// facing, thread, carving) it means nothing
+fn there_and_back(mut s: Shape) -> Shape {
+    if s.mill_dir == "both" {
+        s.mill_back = matches!(s.mode.as_str(), "outside" | "inside" | "on-line" | "pocket" | "chamfer" | "roundover");
+        s.mill_dir = if s.mill_back { "conventional".into() } else { String::new() };
+    }
+    s
 }
 
 /// Soll die Bahn gegen den Uhrzeigersinn laufen? None = keine Vorgabe (millDir.ts)
@@ -1545,9 +1560,21 @@ impl Gen<'_> {
                 self.g1(*p);
             }
             self.g1(pts[0]);
+            self.go_back(pts, true);
             self.lead_end(plan);
         }
         self.safe();
+    }
+
+    /// The path just milled once more in the other direction, at the same depth; afterwards the bit is at its start
+    fn go_back(&mut self, pts: &[P], closed: bool) {
+        if !self.back || pts.len() < 2 {
+            return;
+        }
+        // closed: the bit already is at the first point; open: at the last one
+        for p in pts[..if closed { pts.len() } else { pts.len() - 1 }].iter().rev() {
+            self.g1(*p);
+        }
     }
 
     fn plunge_straight(&mut self, z: f64) {
@@ -1565,10 +1592,10 @@ impl Gen<'_> {
         self.g0(start);
         let passes = self.passes.clone();
         // hin und her: die nächste Tiefe beginnt dort, wo der Fräser steht
-        let both = self.both_ways && !closed;
+        let both = self.both_ways && !closed && !self.back;
         let back: Vec<P> = if both { pts.iter().rev().copied().collect() } else { vec![] };
         for (i, &z) in passes.iter().enumerate() {
-            if !closed && i > 0 && !both {
+            if !closed && i > 0 && !both && !self.back {
                 self.safe();
                 self.g0(start);
             }
@@ -1580,6 +1607,7 @@ impl Gen<'_> {
             if closed {
                 self.g1(start);
             }
+            self.go_back(pts, closed);
         }
         self.safe();
     }
@@ -1651,7 +1679,9 @@ impl Gen<'_> {
             ($z:expr) => {{
                 let z: f64 = $z;
                 let mut up = false;
-                for j in 1..seq.len() {
+                let n = seq.len() - 1;
+                // there, and with `back` the same way back, over the tabs at the same height
+                for (j, to) in (1..=n).map(|j| (j, j)).chain((1..=n).rev().map(|j| (j, j - 1)).take(if self.back { n } else { 0 })) {
                     let want = z < z_tab - 1e-6 && in_tab((seq[j - 1].1 + seq[j].1) / 2.0);
                     if want && !up {
                         let line = format!("G1 Z{} {}\n", f3(z_tab), self.c("gc.tab", &[]));
@@ -1661,7 +1691,7 @@ impl Gen<'_> {
                         self.plunge_straight(z);
                         up = false;
                     }
-                    self.g1(seq[j].0);
+                    self.g1(seq[to].0);
                 }
             }};
         }
@@ -1720,7 +1750,7 @@ impl Gen<'_> {
         let s0 = to_machine(shape.x, shape.y);
         self.g0(s0);
         let e0 = to_machine(shape.x + shape.w, shape.y + shape.h);
-        if self.both_ways {
+        if self.both_ways || self.back {
             return self.mill_path(&[s0, e0], false);
         }
         let passes = self.passes.clone();
@@ -1750,6 +1780,9 @@ impl Gen<'_> {
             allow = 0.0;
         }
         let radius_mm = radius_final + if mode == "outside" { allow } else { -allow };
+        // with an allowance the way back belongs to the finishing pass
+        let back = self.back;
+        self.back = back && !(allow > 0.0);
         let all_passes = self.passes.clone();
         let tab = if mode != "on-line" { shape.tab.as_ref() } else { None };
         if !last && (mode == "outside" || mode == "inside") {
@@ -1791,6 +1824,7 @@ impl Gen<'_> {
                             fin
                         };
                         self.finish_start();
+                        self.back = back;
                         let keep = self.finish_feed_on(shape);
                         self.mill_tabbed(&fin, shape, tab, Some(&[ring]));
                         self.finish_feed_off(keep);
@@ -1816,6 +1850,9 @@ impl Gen<'_> {
                 }
                 _ => None,
             };
+            let other = if cmd == "G3" { "G2" } else { "G3" };
+            // the same circle in the other direction
+            let again = if self.back { format!("{other} X{} Y{} I0.000 J{}\n", f3(entry_x), f3(entry_y), f3(-radius_mm)) } else { String::new() };
             let full = |zz: Option<f64>| format!("{cmd} X{} Y{}{} I0.000 J{}\n", f3(entry_x), f3(entry_y), zz.map_or(String::new(), |v| format!(" Z{}", f3(v))), f3(-radius_mm));
             for (i, &z) in passes.iter().enumerate() {
                 let z_top = if i > 0 { passes[i - 1] } else { self.pass_top };
@@ -1824,7 +1861,7 @@ impl Gen<'_> {
                     if !self.lead_begin(pl, z_top, z) {
                         self.plunge_straight(z);
                     }
-                    let line = full(None);
+                    let line = full(None) + &again;
                     self.push(&line);
                     self.lead_end(pl);
                     continue;
@@ -1845,7 +1882,7 @@ impl Gen<'_> {
                     let line = format!("G1 Z{} F{}\nF{}\n", f2(z), js_num(self.plunge), js_num(self.feed_xy));
                     self.push(&line);
                 }
-                let line = full(None);
+                let line = full(None) + &again;
                 self.push(&line);
             }
             if allow > 0.0 {
@@ -1860,10 +1897,11 @@ impl Gen<'_> {
                 let line = format!("{}\n", self.c("gc.finish", &[]));
                 self.push(&line);
                 let keep = self.finish_feed_on(shape);
+                let round = |cmd: &str| format!("{cmd} X{} Y{} I0.000 J{}\n", f3(center[0]), f3(y_f), f3(-radius_final));
                 let line = format!(
-                    "G1 Z{} F{}\nG1 X{} Y{} F{}\n{cmd} X{} Y{} I0.000 J{}\nG1 X{} Y{}\n",
+                    "G1 Z{} F{}\nG1 X{} Y{} F{}\n{}{}G1 X{} Y{}\n",
                     f3(z), js_num(self.plunge), f3(center[0]), f3(y_f), js_num(self.feed_xy),
-                    f3(center[0]), f3(y_f), f3(-radius_final), f3(center[0]), f3(center[1] + radius_mm)
+                    round(cmd), if back { round(other) } else { String::new() }, f3(center[0]), f3(center[1] + radius_mm)
                 );
                 self.push(&line);
                 self.finish_feed_off(keep);
@@ -2474,7 +2512,10 @@ impl Gen<'_> {
             self.push(&s);
             for z in self.passes.clone() {
                 self.plunge_straight(z);
-                let s = format!("{cmd} {top} I0.000 J{}\n", f3(-r));
+                let mut s = format!("{cmd} {top} I0.000 J{}\n", f3(-r));
+                if self.back {
+                    s += &format!("{} {top} I0.000 J{}\n", if cmd == "G3" { "G2" } else { "G3" }, f3(-r));
+                }
                 self.push(&s);
             }
             self.safe();
@@ -2649,6 +2690,9 @@ impl Gen<'_> {
         let region = Region::new(zone(outer, &islands, self.tool_radius + allow, dir));
         let walls = pocket_wall_paths(outer, &islands, self.tool_radius + allow, dir).len();
         let plan = pocketlink::plan(paths, walls, &region, strategy, step, self.tool_radius * 2.0, extra);
+        // there and back: only along the walls, and with an allowance only in the finishing pass
+        let sides: Vec<PocketPath> = if self.back && !(allow > 0.0) { pocket_wall_paths(outer, &islands, self.tool_radius, dir) } else { vec![] };
+        let on_wall: Vec<bool> = plan.steps.iter().map(|s| s.path.closed && s.path.pts.len() > 1 && s.path.pts.iter().all(|p| sides.iter().any(|w| dist_to_path(*p, &w.pts, w.closed) < 1e-4))).collect();
         for (i, &z) in passes.iter().enumerate() {
             let prev_z = if i > 0 { passes[i - 1] } else { 0.0 };
             for (n, st) in plan.steps.iter().enumerate() {
@@ -2692,6 +2736,9 @@ impl Gen<'_> {
                 }
                 if p.closed {
                     self.g1(s);
+                }
+                if on_wall[n] {
+                    self.go_back(&p.pts, true);
                 }
             }
         }
@@ -2747,6 +2794,7 @@ impl Gen<'_> {
                 }
                 if w.closed {
                     self.g1(start);
+                    self.go_back(&w.pts, true);
                 }
                 // zurück in den freien Bereich, von dort geht es zur nächsten Wand
                 at = if w.closed { entry } else { nearest_on(&paths, w.pts[w.pts.len() - 1]) }.filter(|_| !left.is_empty());
@@ -2797,7 +2845,9 @@ impl Gen<'_> {
         }
         for (i, z) in self.passes.clone().into_iter().enumerate() {
             // zurück zum Anfang erst oben: gerade zurück liefe die Sehne quer durch ungefrästes Material (wie mill_path)
-            if i > 0 && self.both_ways {
+            if i > 0 && self.back {
+                // there and back: the bit is at the start again
+            } else if i > 0 && self.both_ways {
                 // hin und her: am Ende des Bogens tiefer und denselben Bogen zurück
                 std::mem::swap(&mut start, &mut end);
                 clockwise = !clockwise;
@@ -2811,6 +2861,10 @@ impl Gen<'_> {
             let cmd = if clockwise { "G2" } else { "G3" };
             let line = format!("G1 Z{} F{}\nF{}\n{cmd} X{} Y{} I{} J{}\n", f2(z), js_num(self.plunge), js_num(self.feed_xy), f3(end[0]), f3(end[1]), f3(i_val), f3(j_val));
             self.push(&line);
+            if self.back {
+                let line = format!("{} X{} Y{} I{} J{}\n", if clockwise { "G3" } else { "G2" }, f3(start[0]), f3(start[1]), f3(center[0] - end[0]), f3(center[1] - end[1]));
+                self.push(&line);
+            }
         }
         self.safe();
     }
@@ -2867,6 +2921,9 @@ impl Gen<'_> {
             };
             apply_cut_closed(lp, shape)
         };
+        // with an allowance the way back belongs to the finishing pass
+        let back = self.back;
+        self.back = back && !(allow > 0.0);
         let all_passes = self.passes.clone();
         if !last && !loops.is_empty() {
             self.mill_trochoid(shape, &pts, inside, allow, shape.tab.as_ref());
@@ -2894,6 +2951,7 @@ impl Gen<'_> {
         }
         if allow > 0.0 {
             self.finish_start();
+            self.back = back;
             let keep = self.finish_feed_on(shape);
             for path in offset_polygon(&pts, offset, 0.01).into_iter().map(orient) {
                 let tabbed = match shape.tab.as_ref() {
@@ -2948,7 +3006,7 @@ impl Gen<'_> {
         self.g0(entry.unwrap_or(start));
         let passes = self.passes.clone();
         for (i, &z) in passes.iter().enumerate() {
-            if !closed && i > 0 {
+            if !closed && i > 0 && !self.back {
                 self.safe();
                 self.g0(start);
             }
@@ -2964,6 +3022,7 @@ impl Gen<'_> {
             if closed {
                 self.g1(start);
             }
+            self.go_back(pts, closed);
         }
         if let Some(e) = entry {
             if self.cur_lead.as_ref().is_some_and(|l| l.out) {
@@ -3631,6 +3690,13 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
             return Err("shape names a tool that is not in the job".into());
         }
     }
+    let backed;
+    let job = if job.shapes.iter().any(|s| s.mill_dir == "both") {
+        backed = Job { shapes: job.shapes.iter().cloned().map(there_and_back).collect(), ..job.clone() };
+        &backed
+    } else {
+        job
+    };
     // Spindel läuft andersherum (M4): Gleich- und Gegenlauf tauschen die Bahnrichtung (issue #35)
     let flipped;
     let job = if job.spindle.trim() == "M4" && job.shapes.iter().any(|s| !s.mill_dir.is_empty()) {
@@ -3656,7 +3722,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
         }
         None => job,
     };
-    let mut g = Gen { job, out: String::new(), tool_radius: 1.5, step_z: 1.5, feed_xy: 800.0, rpm: 12000.0, plunge: 300.0, ramp_tan: 0.0, passes: vec![], cur_lead: None, cur_shape: 0, reamer: false, tool: None, converted: false, pass_top: 0.0, skin_depth: None, warns: vec![], threads: vec![], sections: vec![], n: 0, skin_ignored: 0, both_ways: false, blade: crate::dragknife::START };
+    let mut g = Gen { job, out: String::new(), tool_radius: 1.5, step_z: 1.5, feed_xy: 800.0, rpm: 12000.0, plunge: 300.0, ramp_tan: 0.0, passes: vec![], cur_lead: None, cur_shape: 0, reamer: false, tool: None, converted: false, pass_top: 0.0, skin_depth: None, warns: vec![], threads: vec![], sections: vec![], n: 0, skin_ignored: 0, both_ways: false, back: false, blade: crate::dragknife::START };
 
     // ---- Kopf ----
     let head = format!("G21 {}\nG90 {}\nG0 Z{} {}\n", g.c("gc.unitMm", &[]), g.c("gc.absolute", &[]), f2(SAFE_Z), g.c("gc.safeZ", &[]));
@@ -3805,6 +3871,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 }
                 let line = format!("\n{}\n", g.c("gc.rest", &[("n", form_counter.to_string())]));
                 g.push(&line);
+                g.back = rest.mill_back;
                 g.mill_rest(k);
                 if let Some((plan, set)) = rest_skin {
                     if !plan.last.is_empty() {
@@ -3844,6 +3911,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 None => &job.shapes[k],
             };
             g.both_ways = shape.both_ways && shape.open_ends().is_some();
+            g.back = shape.mill_back;
             g.converted = shape.converted;
             if let Some(id) = shape.parent_chain_id.as_ref().filter(|id| !id.is_empty()) {
                 if !chained.insert(id.clone()) {
@@ -4114,6 +4182,8 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
             g.skin_depth = Some(j.plan.through);
             g.cur_lead = j.lead.clone();
             g.cur_shape = j.k;
+            // the part is loose after this cut: never along it again
+            g.back = false;
             g.converted = j.shape.converted;
             g.n = j.n;
             // Hinweise, die schon beim Fräsen der Form kamen (Stege passen nicht, kein Platz zum Anfahren …), nicht doppelt
@@ -4688,6 +4758,98 @@ mod tests {
         assert_eq!(arc("outside", "climb", "M4"), "G3");
         assert_eq!(arc("outside", "conventional", "M4"), "G2");
         assert_eq!(arc("inside", "climb", "M4"), "G2");
+    }
+
+    /// "Both": every pass runs its path there and back at the same depth, starts and ends at the same place, and touches nothing else
+    #[test]
+    fn both_runs_there_and_back_at_the_same_depth() {
+        // moves below the surface: (x, y, z, turn) with turn = G2/G3 or 1
+        type Cut = (f64, f64, f64, u8);
+        let cuts = |s: &Shape, spindle: &str, strategy: &str| -> (Vec<Cut>, usize) {
+            let mut j = job(vec![s.clone()]);
+            (j.spindle, j.pocket_strategy) = (spindle.into(), strategy.into());
+            let g = generate(&j).unwrap();
+            let (mut p, mut out, mut lifts) = ([0.0f64; 3], vec![], 0);
+            for l in g.lines() {
+                let l = l.split('(').next().unwrap();
+                let Some(cmd) = l.split(' ').next().filter(|c| matches!(*c, "G0" | "G1" | "G2" | "G3")) else { continue };
+                let was = p;
+                for w in l.split(' ').skip(1).filter(|w| !w.is_empty()) {
+                    if let (Some(k), Ok(v)) = ("XYZ".find(&w[..1]), w[1..].parse::<f64>()) {
+                        p[k] = v;
+                    }
+                }
+                lifts += usize::from(p[2] > 0.0 && was[2] < 0.0);
+                if p[2] < 0.0 && (matches!(cmd, "G2" | "G3") || p[..2] != was[..2]) {
+                    out.push((p[0], p[1], p[2], cmd.as_bytes()[1] - b'0'));
+                }
+            }
+            (out, lifts)
+        };
+        let circle = |mode: &str| Shape { kind: "circle".into(), x: 100.0, y: 60.0, w: 20.0, h: 20.0, points: vec![], ..square(mode) };
+        let open = Shape { closed: false, ..square("on-line") };
+        let line = Shape { kind: "line".into(), closed: false, points: vec![], ..square("on-line") };
+        let arc = Shape { kind: "arc".into(), closed: false, points: vec![], h: 0.0, mid_x: 60.0, mid_y: 60.0, ..square("on-line") };
+        let tabs = Shape { tab: serde_json::from_value(serde_json::json!({ "manual": false, "n": 2, "len": 4, "h": 1 })).ok(), ..square("outside") };
+        for (name, s) in [("outside", square("outside")), ("inside", square("inside")), ("on-line", square("on-line")), ("circle", circle("outside")), ("hole", circle("inside")), ("open", open), ("line", line), ("arc", arc)] {
+            let with = |d: &str, sp: &str| cuts(&Shape { mill_dir: d.into(), ..s.clone() }, sp, "");
+            let (one, _) = with("conventional", "M3");
+            let (two, lifts) = with("both", "M3");
+            assert_eq!(two.len(), one.len() * 2, "{name}");
+            // one level after the other: the first half is the normal path, the second half its points backwards
+            let mut at = 0;
+            for z in one.iter().map(|c| c.2).fold(vec![], |mut v: Vec<f64>, z| { if v.last() != Some(&z) { v.push(z) } v }) {
+                let there: Vec<Cut> = one.iter().copied().filter(|c| c.2 == z).collect();
+                let n = there.len();
+                assert_eq!(two[at..at + n], there[..], "{name} {z}");
+                let back = &two[at + n..at + 2 * n];
+                for k in 0..n - 1 {
+                    let want = there[n - 2 - k];
+                    assert_eq!((back[k].0, back[k].1, back[k].2), (want.0, want.1, z), "{name} {z}");
+                }
+                if there[0].3 != 1 {
+                    assert_eq!(back[0].3, 5 - there[0].3, "{name}: the arc turns round");
+                }
+                at += 2 * n;
+            }
+            assert_eq!(lifts, 1, "{name} stays down between the passes");
+            // spindle the other way: conventional first there too
+            assert_eq!(with("both", "M4").0[0], with("conventional", "M4").0[0], "{name}");
+        }
+        // over the tabs both times, never through them
+        let (one, _) = cuts(&Shape { mill_dir: "conventional".into(), ..tabs.clone() }, "M3", "");
+        let (two, _) = cuts(&Shape { mill_dir: "both".into(), ..tabs.clone() }, "M3", "");
+        let tab = |l: &[Cut]| -> Vec<(i64, i64)> {
+            let mut v: Vec<(i64, i64)> = l.iter().filter(|c| c.2 == -2.0).map(|c| ((c.0 * 1e3).round() as i64, (c.1 * 1e3).round() as i64)).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        assert!(tabs.tab.is_some() && tab(&one).len() >= 2 && two.iter().filter(|c| c.2 == -2.0).count() == 2 * one.iter().filter(|c| c.2 == -2.0).count(), "{one:?}");
+        // allowance: only the finishing pass runs back
+        for s in [square("outside"), circle("inside"), square("pocket")] {
+            let n = |d: &str, allow: f64, z: f64| cuts(&Shape { mill_dir: d.into(), finish_allow: allow, ..s.clone() }, "M3", "").0.iter().filter(|c| c.2 == z).count();
+            let round = if s.mode == "pocket" { 4 } else { n("conventional", 0.0, -3.0) };
+            assert_eq!(n("both", 0.3, -3.0), n("conventional", 0.3, -3.0) + round, "{} {}", s.kind, s.mode);
+            assert_eq!(n("both", 0.3, -1.5), n("conventional", 0.3, -1.5), "{} {}", s.kind, s.mode);
+        }
+        // pocket: the wall at every depth, the floor once
+        for strategy in ["", "spiral", "adaptive"] {
+            let p = |d: &str| cuts(&Shape { mill_dir: d.into(), ..square("pocket") }, "M3", strategy).0.len();
+            assert_eq!(p("both") - p("conventional"), 4 * 2, "{strategy}");
+        }
+        // the skin left at the bottom is cut through once: the part is loose then
+        let skin = Shape { skin: serde_json::from_value(serde_json::json!({ "h": 0.5, "cut": true, "feed": 50 })).ok(), ..square("outside") };
+        assert!(skin.skin.is_some());
+        let at = |d: &str, z: f64| cuts(&Shape { mill_dir: d.into(), ..skin.clone() }, "M3", "").0.iter().filter(|c| c.2 == z).count();
+        assert_eq!((at("both", -3.0), at("both", -2.5)), (at("conventional", -3.0), 2 * at("conventional", -2.5)));
+        assert!(at("both", -3.0) >= 4 && at("both", -2.5) >= 8);
+        // and only for the shape that asks for it
+        let two = |a: &str, b: &str| generate(&job(vec![Shape { mill_dir: a.into(), ..square("outside") }, Shape { mill_dir: b.into(), x: 200.0, ..circle("inside") }])).unwrap().lines().filter(|l| l.starts_with("G3 ") || l.starts_with("G2 ")).count();
+        assert_eq!((two("both", ""), two("", "both")), (2, 4));
+        // no wall, no way back
+        let drill = Shape { mill_dir: "both".into(), ..circle("drill") };
+        assert_eq!(generate(&job(vec![drill.clone()])).unwrap(), generate(&job(vec![Shape { mill_dir: "".into(), ..drill }])).unwrap());
     }
 
     /// geschlossen auf der Linie: Gleich-/Gegenlauf läuft wie außen (Issue #35); ohne Vorgabe bleibt die gezeichnete Richtung

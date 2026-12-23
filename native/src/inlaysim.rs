@@ -869,6 +869,7 @@ mod tests {
         let top_left = c["points"].as_array().unwrap().iter().all(|q| q["x"].as_f64().unwrap() > bounds(&c).min_x + 1.0 || q["y"].as_f64().unwrap() < bounds(&c).max_y - 1.0);
         assert!(top_left);
         // skin and tabs
+        assert!(p.beds[0][4].get("millDir").is_none());
         let l = calc::links(&p, &t).remove(0);
         let src = calc::numbers(&p, 0, &l.id, "f");
         let remake = |ed: &mut Editor, p: &mut Project, s: &Set| {
@@ -880,6 +881,11 @@ mod tests {
         assert!((g[0].1 + 8.0 - 0.508).abs() < 0.002 && (g[1].1 + 12.0 - 0.508).abs() < 0.002, "{g:?}");
         remake(&mut ed, &mut p, &Set { hold: "tabs".into(), ..s.clone() });
         assert!(p.beds[0][4]["tabMode"] == "auto" && part(&p, "c")["tabN"] == 4 && p.beds[0][4].get("skinH").is_none());
+        // direction: goes to both cut-outs, is taken over when chosen there by hand, and leaves the lid when it is not cut out any more
+        remake(&mut ed, &mut p, &Set { cut_dir: "both".into(), ..s.clone() });
+        assert!(p.beds[0][4]["millDir"] == "both" && part(&p, "c")["millDir"] == "both");
+        p.beds[0][4]["millDir"] = json!("climb");
+        assert_eq!(calc::taken_over(&p, &calc::links(&p, &t)[0]).cut_dir, "climb");
         // a rectangle instead: the lid is again what it was, and a rectangle goes away without a trace
         remake(&mut ed, &mut p, &Set { f_cut: "rect".into(), f_rect: [110.0, 80.0, 6.0], m_cut: "".into(), ..s.clone() });
         assert!(own.as_object().unwrap().iter().all(|(k, v)| p.beds[0][4][k] == *v) && p.beds[0][4].get("inlay").is_none());
@@ -907,7 +913,7 @@ mod tests {
         let mut p = project(artwork());
         let mut ed = Editor::new(3);
         calc::build(&mut ed, &mut p, &Set { hold: "tabs".into(), ..set() }, &(0..4).collect(), None, &t).unwrap();
-        for k in ["fCut", "fRect", "mCut", "cutTool", "hold", "over", "skin"] {
+        for k in ["fCut", "fRect", "mCut", "cutTool", "cutDir", "hold", "over", "skin"] {
             p.beds[1][0]["inlay"]["set"].as_object_mut().unwrap().shift_remove(k);
         }
         let l = calc::links(&p, &t).remove(0);

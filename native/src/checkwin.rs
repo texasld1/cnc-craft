@@ -158,6 +158,7 @@ impl App {
             rot: crate::simmatview::rot_plan(&crate::rpjob::rotary_load(&st), &mode, true),
             bed: self.project.bed,
             lost: self.link.connected() && self.link.is_grbl() && !crate::placeswin::homed(&self.link.settings, self.link.home_state()),
+            back: self.project.shapes().iter().any(|s| s["millDir"] == "both" || s["ops"].as_array().is_some_and(|l| l.iter().any(|o| o["millDir"] == "both"))),
             own,
             knife: crate::run::knife_text(&self.tx),
             deep: self.tx.raw("stock.tooDeep").split('{').next().unwrap_or("").to_string(),

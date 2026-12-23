@@ -1287,11 +1287,13 @@ impl App {
                 todo.push(Edit::LineSide);
             }
         }
-        let dir_opts = vec![(String::new(), tx.t("rp.millDir.default")), ("climb".into(), tx.t("rp.millDir.climb")), ("conventional".into(), tx.t("rp.millDir.conventional"))];
+        let dir_opts = vec![(String::new(), tx.t("rp.millDir.default")), ("climb".into(), tx.t("rp.millDir.climb")), ("conventional".into(), tx.t("rp.millDir.conventional")), ("both".into(), tx.t("rp.millDir.both"))];
         // offen: keine Seite, Gleich-/Gegenlauf wirkt nicht (issue #35); geschlossen auf der Linie wie außen
         let dir_on = sel.is_empty() || sel.iter().any(|s| dir_fits(s));
+        // there and back works on every path
+        let dir_opts: Vec<(String, String)> = dir_opts.into_iter().filter(|o| dir_on || o.0.is_empty() || o.0 == "both" || o.0 == f.mill_dir).collect();
         let dir_tip = tx.t(if dir_on { "rp.millDirTip" } else { "rp.millDirNoSide" });
-        if let Some(v) = row(ui, &tx.t("rp.millDir"), &dir_tip, |ui| combo(ui, "mill-dir", &f.mill_dir, &dir_opts, 110.0, dir_on)) {
+        if let Some(v) = row(ui, &tx.t("rp.millDir"), &dir_tip, |ui| combo(ui, "mill-dir", &f.mill_dir, &dir_opts, 110.0, true)) {
             f.mill_dir = v;
             todo.push(Edit::MillDir);
         }

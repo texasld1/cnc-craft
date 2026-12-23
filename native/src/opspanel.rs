@@ -112,7 +112,7 @@ pub fn display(o: &Value, tool_ids: &[String]) -> RowIn {
     let kind = o.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
     let tool = o.get("toolId").and_then(Value::as_str).filter(|id| tool_ids.iter().any(|t| t == id)).unwrap_or("").to_string();
     let dir = match o.get("millDir").and_then(Value::as_str) {
-        Some(d @ ("climb" | "conventional")) => d.to_string(),
+        Some(d @ ("climb" | "conventional" | "both")) => d.to_string(),
         _ => String::new(),
     };
     // Zahlenfelder: ein Text, der keine Zahl ist („undefined“), bleibt leer
@@ -385,7 +385,7 @@ impl App {
         for i in 0..tools.len() {
             tool_opts.push((tool_ids[i].clone(), tool_label(&tools, i)));
         }
-        let dir_opts: Vec<(String, String)> = ["", "climb", "conventional"].iter().map(|d| (d.to_string(), tx.t(&format!("rp.millDir.{}", if d.is_empty() { "default" } else { d })))).collect();
+        let dir_opts: Vec<(String, String)> = ["", "climb", "conventional", "both"].iter().map(|d| (d.to_string(), tx.t(&format!("rp.millDir.{}", if d.is_empty() { "default" } else { d })))).collect();
         // „Standard“ = das gewählte Werkzeug
         let active = self.rp_tool_for(&Value::Null, &tools);
         let n_rows = st.rows.len();
