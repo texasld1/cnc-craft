@@ -7,6 +7,7 @@
 //! `project.data["laserLayers"]` lesen, steht dort ab dann ein Spiegel der ganzen Bibliothek; legt ein Fenster dort eine
 //! Ebene an, wandert sie beim nächsten Bild in die Bibliothek (`lib_sync`). Geschrieben wird nur über natstore.rs, nie in
 //! die Dateien der App. Lässt sich nichts speichern, bleibt das Projekt, wie es in der Datei stand.
+use eframe::egui;
 use crate::gcode::js_roundtrip;
 use crate::libdata::{Kind, Libs};
 use crate::natstore::{self, Store};
@@ -96,11 +97,39 @@ fn keep_lists(p: &mut Project, libs: &Libs) {
     p.set_lists_taken(false);
 }
 
+/// A bit of a project that this computer's library did not have: name, diameter, and the diameter of the bit that had its place here
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewBit {
+    pub name: String,
+    pub dia: f64,
+    pub here: Option<f64>,
+}
+thread_local! {
+    /// bits that came with the last project; the window says so until it is closed
+    static NEW_BITS: std::cell::RefCell<Vec<NewBit>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Bits in `now` that were not there before; `moved` = (id in the project, id here)
+fn new_bits(before: &[Value], now: &[Value], moved: &[(String, String)]) -> Vec<NewBit> {
+    use crate::libdata::{id_of, num, text};
+    now.iter()
+        .filter(|t| !before.iter().any(|b| id_of(b) == id_of(t)))
+        .map(|t| {
+            let from = moved.iter().find(|m| m.1 == id_of(t)).map_or(id_of(t), |m| m.0.as_str());
+            let here = before.iter().find(|b| id_of(b) == from).map(|b| num(b, "diameter")).filter(|d| (d - num(t, "diameter")).abs() > 0.005);
+            NewBit { name: text(t, "name").to_string(), dia: num(t, "diameter"), here }
+        })
+        .collect()
+}
+
 fn merge_lists(p: &mut Project, libs: &mut Libs, own: &mut Store) -> Vec<(&'static str, usize)> {
     let mut notes = vec![];
     for (k, key, note) in LISTS {
         let raw = p.data.get(key).cloned();
+        let before = if k == Kind::Tools { libs.tools.items.clone() } else { vec![] };
         let (n, moved) = libs.merge_project(k, raw.as_ref());
+        if k == Kind::Tools && n > 0 {
+            NEW_BITS.set(new_bits(&before, &libs.tools.items, &moved));
+        }
         remap(p, k, &moved);
         if n > 0 {
             libs.store(k, own);
@@ -204,6 +233,26 @@ impl App {
         true
     }
 
+    /// "These bits came with the project": they are in the library now, but are they in the drawer?
+    pub(crate) fn new_bits_window(&mut self, ctx: &egui::Context) {
+        let list = NEW_BITS.with(|b| b.borrow().clone());
+        // a milling matter only
+        if list.is_empty() || self.cur_mode() != "mill" {
+            return;
+        }
+        let rows: Vec<String> = list
+            .iter()
+            .map(|b| {
+                let row = format!("• {} · {}", crate::unitfld::dia(b.dia), b.name);
+                b.here.map_or(row.clone(), |d| format!("{row} {}", self.tx.tv("tool.newHere", &[("d", crate::unitfld::dia(d))])))
+            })
+            .collect();
+        let text = format!("{}\n\n{}\n\n{}", self.tx.t("tool.newText"), rows.join("\n"), self.tx.t("tool.newHint"));
+        if crate::startgate::question(ctx, "nat-new-bits", &self.tx.t("tool.newTitle"), &text, &[("OK".into(), true)], 0, false).is_some() {
+            NEW_BITS.set(vec![]);
+        }
+    }
+
     fn mirror_done(&mut self) {
         self.mirror = Mirror { rev: natstore::rev(), layers: self.project.data.get("laserLayers").cloned().unwrap_or(Value::Null) };
         crate::rpanel::reload();
@@ -285,6 +334,9 @@ mod tests {
             let (mut libs, mut o) = (Libs::load(&s, &tx), own());
             let notes = take_lists(&mut p, &mut libs, &mut o);
             assert_eq!(notes, [("tool.importedFromProject", 2), ("laser.importedFromProject", 2)]);
+            // both are named: one was unknown here, the other one has another size here
+            let bits = NEW_BITS.with(|b| b.borrow().clone());
+            assert_eq!(bits.iter().map(|b| (b.name.as_str(), b.dia, b.here)).collect::<Vec<_>>(), [("Other", 6.0, Some(3.0)), ("Z", 1.5, None)]);
             // gleiche Kennung, andere Werte: neue Kennung, Form und Schnittwerte umgehängt
             let id = p.beds[0][0]["toolId"].as_str().unwrap().to_string();
             assert_ne!(id, "a");

@@ -238,7 +238,7 @@ impl TexWin {
                         }
                         if self.mill {
                             ui.label(tx.t("pcb.tool"));
-                            let name = |t: &Value| format!("{} · Ø{}", t["name"].as_str().unwrap_or(""), crate::jobtext::js_string(&t["diameter"]));
+                            let name = |t: &Value| format!("{} · {}", t["name"].as_str().unwrap_or(""), crate::unitfld::dia(crate::libdata::num(t, "diameter")));
                             let cur = self.tool().map(name).unwrap_or_default();
                             egui::ComboBox::from_id_salt("tex-tool").selected_text(cur).width(150.0).show_ui(ui, |ui| {
                                 for t in &self.tools {

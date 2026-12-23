@@ -238,6 +238,8 @@ pub struct SetupIn<'a> {
     pub tpls: &'a [String],
     /// Rohteil: x, y, w, h, Dicke (0 = keine)
     pub plate: [f64; 5],
+    /// das Rohteil ist genau so groß, daneben ist nichts (Stecker eines Inlays)
+    pub plate_exact: bool,
     /// zweiseitig: Dicke
     pub two_sided: Option<f64>,
     /// Zwiebelhaut: Materialdicke laut Programm
@@ -298,7 +300,7 @@ pub fn setup(p: &Program, rot: Option<&RotInfo>, i: &SetupIn) -> Option<Setup> {
         }
     };
     let kerf = i.cut_kerf.filter(|k| *k != 0.0 && !k.is_nan()).unwrap_or(1.5);
-    let stock = PlateStock { x: Some(i.plate[0]), y: Some(i.plate[1]), w: i.plate[2], h: i.plate[3] };
+    let stock = PlateStock { x: Some(i.plate[0]), y: Some(i.plate[1]), w: i.plate[2], h: i.plate[3], exact: i.plate_exact };
     Some(Setup { kind, tools, auto, stock, s_max: i.s_max, kerf, look: i.look.clone() })
 }
 
@@ -727,7 +729,7 @@ mod tests {
         let text = "G21\nG0 Z5\nG0 X10 Y10\nG1 Z-3 F300\nG1 X40\nG1 Y40\nG0 Z5\nG0 X60 Y60\nG1 Z-2\nG0 Z5\n";
         let p = parse(text);
         let lines: Vec<&str> = text.split('\n').collect();
-        let i = SetupIn { mode: "mill", lines: &lines, tool_lib: &[json!({ "id": "a", "name": "E3", "type": "endmill", "diameter": 3 })], tool_active: Some(0), nut: Default::default(), tpls: &[],
+        let i = SetupIn { mode: "mill", plate_exact: false, lines: &lines, tool_lib: &[json!({ "id": "a", "name": "E3", "type": "endmill", "diameter": 3 })], tool_active: Some(0), nut: Default::default(), tpls: &[],
             plate: [0.0, 0.0, 300.0, 300.0, 0.0], two_sided: None, skin_stock: None, layer_thick: None, cut_thick: None, cut_kerf: None, s_max: None, look: look(None, false) };
         let s = setup(&p, None, &i).unwrap();
         assert_eq!(s.kind, "mill");

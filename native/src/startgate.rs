@@ -258,6 +258,7 @@ impl App {
                 self.runner.rack_on = Some(gate);
             }
         }
+        self.runner.show_first = run::first_on(Settings::load().get(run::FIRST_KEY).as_deref());
         self.runner.conn_opts = self.conn_opts_now();
         let now = Instant::now();
         let out = match go {

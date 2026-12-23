@@ -101,6 +101,9 @@ impl App {
     /// Jedes Bild: einen vorbereiteten Start weiterbringen und die Checkliste zeigen
     pub fn run_frame(&mut self, ctx: &egui::Context) {
         if !self.runner.busy() {
+            if crate::lookscene::first_tool() {
+                self.first_ask(ctx);
+            }
             return;
         }
         // erst rechnen, wenn es wirklich weitergeht; die Werte der Steuerung sind die von jetzt
@@ -116,6 +119,7 @@ impl App {
         self.checklist(ctx);
         self.lathe_ask(ctx);
         self.limit_ask(ctx);
+        self.first_ask(ctx);
     }
 
     /// „Job verlässt die Maschinengrenzen“ (limits_allow in startchkw.rs): „Nicht starten“ ist die Vorgabe
@@ -149,6 +153,41 @@ impl App {
             let print = self.print_now();
             self.runner.conn_opts = self.conn_opts_now();
             self.runner.limit_force(&mut self.link, &print, &self.tx)
+        } else {
+            return;
+        };
+        self.log_all(out);
+    }
+
+    /// "Show first tool at start" while the checklist is off: which bit, which speed, which position of the dial. Looks like the
+    /// window of a tool change (tctab.rs); cancel sends nothing
+    fn first_ask(&mut self, ctx: &egui::Context) {
+        let job = match self.runner.pending.as_ref() {
+            Some(Pending { phase: Phase::FirstTool, job, .. }) => *job,
+            None if crate::lookscene::first_tool() => self.runner.job.as_ref().map_or(0, |j| j.id),
+            _ => return,
+        };
+        let list = self.first_box(ctx, job);
+        let tx = &self.tx;
+        let (mut go, mut cancel) = (false, false);
+        crate::theme::window(tx.t("scl.firstTitle")).id(egui::Id::unique("nat-first-tool")).collapsible(false).resizable(false).default_width(380.0).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
+            for l in &list {
+                ui.label(egui::RichText::new(l).strong());
+            }
+            ui.label(plain(&tx.t("scl.firstText")));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                go = ui.button(format!("✓ {}", tx.t("scl.firstGo"))).clicked();
+                cancel = ui.add(egui::Button::new(egui::RichText::new(format!("■ {}", tx.t("dlg.cancel"))).color(crate::theme::DANGER))).clicked();
+            });
+        });
+        cancel |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let out = if cancel {
+            self.runner.cancel(&mut self.link, &self.tx)
+        } else if go {
+            let print = self.print_now();
+            self.runner.conn_opts = self.conn_opts_now();
+            self.runner.confirm(&mut self.link, &print, &self.tx)
         } else {
             return;
         };

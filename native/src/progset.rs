@@ -92,6 +92,10 @@ impl App {
         // liegt auf der Karte der Seite (pagelook::scroll_card in setuptab.rs) – kein eigener Kasten mehr
         let mut open_wiz = false;
         let mut origin = None;
+        // values that are missing here get their defaults when the library reads them
+        let tset = Settings::load().json("cnc_craft_tool_settings").filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+        let (mut router, mut dial) = (tset.get("router").and_then(|v| v.as_str()).unwrap_or("none").to_string(), crate::libdata::text(&tset, "dial").to_string());
+        let router_was = (router.clone(), dial.clone());
         let mut lang = None;
         let mut unit = None;
         let mut light = self.a2.light;
@@ -152,6 +156,19 @@ impl App {
                         open_wiz = true;
                     }
                 });
+                // the same setting as in the tool library
+                set_row(ui, &tx.t("tl.set.router"), &tx.t("tl.set.routerTip"), 180.0, |ui| {
+                    egui::ComboBox::from_id_salt("prog-router").selected_text(tx.t(&format!("tl.router.{router}"))).width(170.0).show_ui(ui, |ui| {
+                        for r in crate::libdata::ROUTER_MODELS {
+                            ui.selectable_value(&mut router, r.to_string(), tx.t(&format!("tl.router.{r}")));
+                        }
+                    });
+                });
+                if router == "own" {
+                    set_row(ui, &tx.t("tl.set.dial"), &tx.t("tl.set.dialTip"), 180.0, |ui| {
+                        ui.add(crate::theme::line(&mut dial).hint_text("10000, 12000, 17000 …").desired_width(170.0));
+                    });
+                }
                 let cur = saved.as_ref().and_then(|s| s.get("origin")).and_then(Value::as_str).unwrap_or("bottom-left").to_string();
                 let hint = if saved.is_some() { tx.t("nat.prog.originHint") } else { tx.t("mw.none") };
                 set_row(ui, &tx.t("rp.origin"), &hint, 200.0, |ui| {
@@ -173,6 +190,12 @@ impl App {
         }
         if light != self.a2.light {
             self.toggle_theme();
+        }
+        if (&router, &dial) != (&router_was.0, &router_was.1) {
+            let mut s = tset;
+            (s["router"], s["dial"]) = (router.into(), dial.into());
+            store_keys(self, &[("cnc_craft_tool_settings", s.to_string())]);
+            self.lib.forget_cache();
         }
         if at_start != start_was {
             store_keys(self, &[(crate::startpage::START_KEY, if at_start { "1" } else { "0" }.into())]);

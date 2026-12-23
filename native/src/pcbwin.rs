@@ -224,7 +224,7 @@ impl App {
 }
 
 fn tool_label(x: &Value) -> String {
-    format!("{} · Ø{}", crate::jobtext::js_string(x.get("name").unwrap_or(&Value::Null)), crate::jobtext::js_string(x.get("diameter").unwrap_or(&Value::Null)))
+    format!("{} · {}", crate::jobtext::js_string(x.get("name").unwrap_or(&Value::Null)), crate::unitfld::dia(crate::libdata::num(x, "diameter")))
 }
 
 fn tool_combo(ui: &mut egui::Ui, salt: &str, list: &[&Value], now: &Value) -> Option<Value> {

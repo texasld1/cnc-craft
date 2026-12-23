@@ -9,7 +9,7 @@ use crate::texts::Texts;
 use std::collections::HashMap;
 
 /// Einstellungen, die den G-Code nicht betreffen (die Checkliste speichert sich beim „Starten“ selbst ab)
-const NOT_GCODE: &[&str] = &[run::CHECKLIST_KEY];
+const NOT_GCODE: &[&str] = &[run::CHECKLIST_KEY, run::FIRST_KEY];
 
 /// Ein Job, der mit „Zur Maschine“ aus der Zeichnung gebaut wurde
 #[derive(Debug, Clone, PartialEq)]

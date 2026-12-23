@@ -50,6 +50,7 @@ struct Cache {
     sig: (usize, usize, usize),
     post: PostSetting,
     checklist: bool,
+    first: bool,
     summary: Summary,
     /// Werkzeuge und Formen wie für die Übersicht (Klick auf eine Zeile)
     tools: Vec<Value>,
@@ -162,7 +163,7 @@ impl App {
                 let (tools, active, bed, order) = Job { project: &self.project, settings: &st, tx: &self.tx, grbl: None }.tool_library_order();
                 let summary = summary(&tools, active, &bed, &order, &self.tx);
                 let checklist = crate::run::checklist("mill", st.get(crate::run::CHECKLIST_KEY).as_deref()).is_some();
-                *c = Some(Cache { at: Instant::now(), sig, post: PostSetting::load(&st), checklist, summary, tools, active, bed });
+                *c = Some(Cache { at: Instant::now(), sig, post: PostSetting::load(&st), checklist, first: crate::run::first_on(st.get(crate::run::FIRST_KEY).as_deref()), summary, tools, active, bed });
             }
             f(c.as_ref().expect("cache"))
         })
@@ -305,8 +306,18 @@ impl App {
         let mut on = self.out_cache(|c| c.checklist);
         let tx = &self.tx;
         let changed = rpsect::check(ui, &tx.t("scl.setting"), &mut on, true).on_hover_text(tx.t("scl.settingTip")).changed();
+        // the checklist already names the first tool: then this one has nothing to say, but keeps its value
+        let mut first = self.out_cache(|c| c.first);
+        let r = rpsect::check(ui, &tx.t("scl.firstAsk"), &mut first, !on).on_hover_text(tx.t("scl.firstAskTip")).on_disabled_hover_text(tx.t("scl.firstAskOff"));
+        let first_changed = r.changed();
+        if on {
+            ui.add(egui::Label::new(RichText::new(tx.t("scl.firstAskOff")).font(theme::font(9.2, W::Regular)).color(MUTED)).wrap());
+        }
         if changed {
             self.checklist_store(on);
+        }
+        if first_changed {
+            self.out_store(crate::run::FIRST_KEY, if first { "1" } else { "0" }.into());
         }
     }
 

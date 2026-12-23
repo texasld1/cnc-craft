@@ -93,7 +93,7 @@ pub fn merge(mut o: Value, raw: Option<&str>) -> Value {
 
 /// „Name · ØD“ wie tool_opts in decoh.rs
 fn tool_label(t: &Value) -> String {
-    format!("{} · Ø{}", crate::simtab::clean_line(&s(t, "name")), s(t, "diameter"))
+    format!("{} · {}", crate::simtab::clean_line(&s(t, "name")), crate::unitfld::dia(crate::libdata::num(t, "diameter")))
 }
 fn tool_of<'a>(list: &'a [Value], id: &Value) -> Option<&'a Value> {
     list.iter().find(|t| t.get("id") == Some(id))

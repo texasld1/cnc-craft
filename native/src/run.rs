@@ -56,6 +56,11 @@ use std::time::{Duration, Instant};
 pub const READ_WAIT: Duration = Duration::from_secs(3);
 /// Einstellung der App: "0" = Start-Checkliste aus (src-ui/startlist.rs)
 pub const CHECKLIST_KEY: &str = "cnc_craft_start_checklist";
+/// "Show first tool at start" (Job → Output → Before the start): on unless switched off
+pub const FIRST_KEY: &str = "cnc_craft_show_first_tool";
+pub fn first_on(stored: Option<&str>) -> bool {
+    stored != Some("0")
+}
 
 /// Was eine Entscheidung ergibt
 #[derive(Debug, Clone, PartialEq)]
@@ -591,6 +596,8 @@ pub enum Phase {
     LatheAsk,
     /// verlässt die Maschinengrenzen: Frage „Trotzdem starten“ (limits_allow in startchkw.rs) mit der Liste
     LimitAsk { list: Vec<String> },
+    /// the checklist is off: which bit has to be in the spindle first (runui.rs)
+    FirstTool,
 }
 
 /// Ein Start zwischen dem Klick und dem Senden
@@ -707,6 +714,8 @@ pub struct Runner {
     /// Prüf-Lauf `$C` wird eingeschaltet (chkrun.rs): Antwort des Fadens; dazu die Original-Zeile jeder gesendeten
     pub check_rx: Option<Receiver<Result<usize, String>>>,
     pub check_origin: Vec<usize>,
+    /// without a checklist: ask for the first tool before the start (FIRST_KEY)
+    pub show_first: bool,
 }
 
 /// Koordinatensystem für den Vorspann beim Fortsetzen: nur GRBL kennt eines (`grbl() ? machine.wcs : ""`)
@@ -747,7 +756,7 @@ fn first_tool_of(text: &str) -> String {
     for l in text.lines().take_while(|l| tool_stop(l).is_none()) {
         let note = l.trim().strip_prefix('(').and_then(|l| l.strip_suffix(')'));
         if let Some((name, d)) = note.and_then(|n| crate::toolnote::parse_note(n.trim(), &tpls)) {
-            return d.map_or(name.clone(), |d| format!("{name}, Ø {d} mm"));
+            return d.map_or(name.clone(), |d| if crate::unitfld::inch() { format!("{name}, {}", crate::unitfld::dia_note(d)) } else { format!("{name}, Ø {d} mm") });
         }
     }
     String::new()
@@ -1062,13 +1071,13 @@ impl Runner {
         let answered = match p.phase {
             Phase::Reading { id, .. } => link.settings_answered(id),
             Phase::Wcs => self.wcs.as_ref().is_none_or(|w| w.h.is_finished()),
-            Phase::Checklist { .. } | Phase::LatheAsk | Phase::LimitAsk { .. } => false,
+            Phase::Checklist { .. } | Phase::LatheAsk | Phase::LimitAsk { .. } | Phase::FirstTool => false,
         };
         match p.tick(now, link.stops(), self.job.as_ref().map(|j| j.id), link.connected(), answered) {
             Next::Wait => vec![],
             Next::Cancel => {
                 // Stopp, Trennen und neues Laden sagen selbst etwas; nur eine offene Liste meldet, dass nichts ging
-                let open = matches!(p.phase, Phase::Checklist { .. } | Phase::LatheAsk | Phase::LimitAsk { .. });
+                let open = matches!(p.phase, Phase::Checklist { .. } | Phase::LatheAsk | Phase::LimitAsk { .. } | Phase::FirstTool);
                 self.drop_pending(link);
                 if open {
                     vec![tx.t("scl.cancelled")]
@@ -1185,6 +1194,10 @@ impl Runner {
                 self.pending = Some(Pending { phase, ..p });
                 vec![]
             }
+            None if self.show_first && p.from == 0 && moves && job.list_kind().starts_with("mill") && (!job.first_tool.is_empty() || first_rpm(&job.lines).is_some()) => {
+                self.pending = Some(Pending { phase: Phase::FirstTool, ..p });
+                vec![]
+            }
             None => self.fire(link, p, print, tx),
         }
     }
@@ -1207,9 +1220,10 @@ impl Runner {
         out
     }
 
-    /// „Starten“ in der Checkliste – nur mit allen Haken
+    /// „Starten“ in der Checkliste – nur mit allen Haken; or "it is loaded" for the first tool
     pub fn confirm(&mut self, link: &mut Link, print: &str, tx: &Texts) -> Vec<String> {
-        let all = matches!(&self.pending, Some(Pending { phase: Phase::Checklist { ticks, .. }, .. }) if ticks.iter().all(|t| *t));
+        let all = matches!(&self.pending, Some(Pending { phase: Phase::Checklist { ticks, .. }, .. }) if ticks.iter().all(|t| *t))
+            || matches!(&self.pending, Some(Pending { phase: Phase::FirstTool, .. }));
         if !all {
             return vec![];
         }
@@ -2028,6 +2042,26 @@ mod tests {
         let _ = r.click(&mut link, "p", Some("0".into()), Instant::now(), &tx);
         let out = frames(&mut r, &mut link, &tx, &|r, _| !r.busy());
         assert!(out.contains(&tx.tv("m.jobStarted", &[("n", "9".into())])), "{out:?}");
+        frames(&mut r, &mut link, &tx, &|_, l| l.last_done.is_some() && l.job.is_none());
+
+        // "Show first tool at start": with the checklist only the checklist asks, without it one question, and cancel sends nothing
+        r.show_first = true;
+        let before = got.lock().unwrap().len();
+        let first = |r: &Runner, _: &Link| matches!(r.pending, Some(Pending { phase: Phase::FirstTool, .. }));
+        let _ = r.click(&mut link, "p", None, Instant::now(), &tx);
+        frames(&mut r, &mut link, &tx, &|r, _| matches!(r.pending, Some(Pending { phase: Phase::Checklist { .. }, .. })));
+        assert_eq!(r.cancel(&mut link, &tx), vec![tx.t("scl.cancelled")]);
+        let _ = r.click(&mut link, "p", Some("0".into()), Instant::now(), &tx);
+        frames(&mut r, &mut link, &tx, &first);
+        for _ in 0..10 {
+            assert!(r.tick(&mut link, &|| "p".into(), Instant::now(), &tx).is_empty() && r.busy());
+        }
+        assert_eq!(r.cancel(&mut link, &tx), vec![tx.t("scl.cancelled")]);
+        assert!(!r.busy() && got.lock().unwrap()[before..].iter().all(|l| l == "$$" || l == "$G"));
+        let _ = r.click(&mut link, "p", Some("0".into()), Instant::now(), &tx);
+        frames(&mut r, &mut link, &tx, &first);
+        assert_eq!(r.confirm(&mut link, "p", &tx), vec![tx.tv("m.jobStarted", &[("n", "9".into())])]);
+        assert!(first_on(None) && first_on(Some("1")) && !first_on(Some("0")));
         link.close_blocking();
     }
 

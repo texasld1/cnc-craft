@@ -280,7 +280,7 @@ fn note_col(k: Note) -> Color32 {
 }
 
 /// Hinweis mit farbigem Strich links (.wr-note/.wr-warn/.wr-test): Fläche 10 % der Farbe, Rundung 6
-pub fn bar_note(ui: &mut egui::Ui, kind: Note, text: &str) {
+pub fn bar_note(ui: &mut egui::Ui, kind: Note, text: &str) -> Response {
     let c = note_col(kind);
     let fill = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 26);
     let resp = egui::Frame::new()
@@ -294,6 +294,7 @@ pub fn bar_note(ui: &mut egui::Ui, kind: Note, text: &str) {
         .response;
     let r = resp.rect;
     ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, c);
+    resp
 }
 
 /// Hinweis mit Rand rundum (.sp-warn / .fl-ok / .fl-err / .fl-block): Fläche 12 %, Rand 40 %, Rundung 8

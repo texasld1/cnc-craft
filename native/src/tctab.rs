@@ -21,9 +21,7 @@ use std::thread::JoinHandle;
 /// offene Rückfrage im Fenster
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ask {
-    Skip,
     Stop,
-    ManualResume,
     Reference,
 }
 
@@ -464,12 +462,10 @@ impl App {
     /// Antwort auf eine Rückfrage
     fn tc_ask_yes(&mut self, a: Ask, ctx: &egui::Context) {
         match a {
-            Ask::Skip => self.tc.sh.answer("skip"),
             Ask::Stop => {
                 let r = self.tx.t("tc.why.user");
                 self.tc_abort(&r, true);
             }
-            Ask::ManualResume => self.tc_manual_resume(ctx),
             Ask::Reference => {
                 // seit der Frage nichts geändert? (kein Job, steht, nichts läuft)
                 if self.tc.busy() || self.link.has_job() || self.probe.busy() || self.link.watch.snap().state != "Idle" {
@@ -575,7 +571,10 @@ impl App {
                     if !msg.is_empty() {
                         ui.label(RichText::new(format!("⚠ {msg}")).color(WARNING));
                     }
-                    if state == "waitResume" {
+                    if matches!(state.as_str(), "waitPlate" | "waitSwap" | "failed") {
+                        small(ui, tx.t(&k("tc.skipNote")), MUTED);
+                    }
+                    if matches!(state.as_str(), "waitResume" | "waitRemove") {
                         if delta.is_some() {
                             ui.label(RichText::new(tx.tv(&k("tc.resDelta"), &params)).strong());
                         } else if z_set.is_some() {
@@ -615,7 +614,7 @@ impl App {
                                 b(ui, format!("↻ {}", tx.t("tc.b.retry")), "go", pending);
                                 b(ui, tx.t(&k("tc.b.skip")), "skip", pending);
                             }
-                            "waitRemove" => b(ui, format!("✓ {}", tx.t("tc.b.removed")), "go", pending),
+                            "waitRemove" => b(ui, format!("✓ {}", tx.t("tc.b.resume")), "go", pending),
                             "waitResume" => b(ui, format!("✓ {}", tx.t("tc.b.resume")), "go", pending),
                             "atcStep" => b(ui, format!("→ {}", tx.t("mag.b.step")), "go", pending),
                             _ => {}
@@ -633,7 +632,8 @@ impl App {
                 });
             match click {
                 Some("go") => self.tc.sh.answer("go"),
-                Some("skip") => self.tc.ask = Some(Ask::Skip),
+                // one click is enough: the window says what happens then
+                Some("skip") => self.tc.sh.answer("skip"),
                 Some("stop") => self.tc.ask = Some(Ask::Stop),
                 Some("close") => {
                     if self.tc.sh.lock().state == "aborted" {
@@ -641,26 +641,21 @@ impl App {
                     }
                 }
                 Some("plate") => self.tc_manual_plate(ctx),
-                Some("mresume") => self.tc.ask = Some(Ask::ManualResume),
+                Some("mresume") => self.tc_manual_resume(ctx),
                 _ => {}
             }
         }
         // Rückfragen (confirm der App)
         let Some(a) = self.tc.ask else { return };
-        let drift = self.tc.sh.lock().kind == "drift";
         let q = match a {
-            Ask::Skip => self.tx.t(if drift { "dr.skipConfirm" } else { "tc.skipConfirm" }),
             Ask::Stop => self.tx.t("tc.stopConfirm"),
-            Ask::ManualResume => self.tx.t("tc.manualConfirm"),
             Ask::Reference => {
                 let s = &self.probe.set;
                 self.tx.tv("tc.refConfirm", &[("x", js_num(s.get("sx"))), ("y", js_num(s.get("sy")))])
             }
         };
         let go = match a {
-            Ask::Skip => self.tx.t(if drift { "dr.b.skip" } else { "tc.b.skip" }),
             Ask::Stop => self.tx.t("tc.b.stop"),
-            Ask::ManualResume => self.tx.t("tc.b.resume"),
             Ask::Reference => self.tx.t("tc.refGo"),
         };
         let (mut yes, mut no) = (false, false);

@@ -78,6 +78,8 @@ pub struct Input {
     pub carve: CarveIn,
     pub rot: Option<RotPlan>,
     pub bed: [f64; 2],
+    /// connected to a machine that has not been homed: it does not know where its ends are
+    pub lost: bool,
     /// der G-Code kommt aus der Zeichnung: die Werkzeuge je Abschnitt sind sicher bekannt
     pub own: bool,
     /// Hinweise aus der Rechnung (übersetzt) und die der Spannmutter (stehen auch in `warnings`)
@@ -319,9 +321,16 @@ pub fn run(i: &Input, stop: &AtomicBool, done: &AtomicU32) -> Option<Report> {
         None => {
             // Laser-Kopf neben der Spindel: im Bett bleiben muss die Maschine, nicht der Laserpunkt
             let b = &crate::laserstep::spindle_bounds(&p.bounds, &i.text);
-            let out = b.iter().all(|v| v.is_finite()) && crate::simtab::out_of_bed(b, i.bed);
+            use crate::simtab::BedFit;
+            let fit = if b.iter().all(|v| v.is_finite()) { crate::simtab::bed_fit(b, i.bed) } else { BedFit::Fits };
             let n = vec![("x0", mm(b[0])), ("x1", mm(b[3])), ("y0", mm(b[1])), ("y1", mm(b[4])), ("w", mm(i.bed[0])), ("h", mm(i.bed[1]))];
-            item("bed", State::Warn, if out { vec![key("jc.bed.out", n)] } else { vec![] })
+            let before = |d| crate::simtab::before_zero(d).map(|(k, v)| key(k, vec![("d", v)])).collect();
+            match fit {
+                BedFit::Out => item("bed", State::Warn, vec![key("jc.bed.out", n)]),
+                // without homing nothing stops the machine at its end: there it stays a warning
+                BedFit::Before(d) => item("bed", if i.lost { State::Warn } else { State::Ok }, before(d)),
+                BedFit::Fits => item("bed", State::Ok, vec![]),
+            }
         }
     };
     let mut warnings: Vec<String> = i.warnings.iter().filter(|w| !i.nut.contains(w)).cloned().collect();
@@ -444,6 +453,7 @@ mod tests {
             carve: CarveIn::flat("mill", vec![tool(6.0)], [0.0, 0.0, 200.0, 200.0, thick]),
             rot: None,
             bed: [300.0, 200.0],
+            lost: false,
             own: true,
             warnings: vec![],
             nut: vec![],
@@ -546,6 +556,13 @@ mod tests {
         let mut i = input(&square(-6.0, false), 12.0);
         i.bed = [90.0, 200.0];
         assert_eq!(state(&check(&i), "bed"), State::Warn);
+        // half a bit before the zero point on a bed with room enough: a note, no warning – unless the machine does not know where it is
+        i.bed = [300.0, 200.0];
+        i.text = Arc::new(square(-6.0, false).replace("Y40", "Y-3.1"));
+        let note = |i: &Input| check(i).items.into_iter().find(|x| x.id == "bed").map(|x| (x.state, x.notes.len())).unwrap();
+        assert_eq!(note(&i), (State::Ok, 1));
+        i.lost = true;
+        assert_eq!(note(&i), (State::Warn, 1));
         // 1200 mm/min bei 12000 U/min, 2 Schneiden = 0,05 je Zahn; der zehnte Teil reibt, 40000 U/min sind zu viel
         let says = |t: String| check(&input(&t, 12.0)).items.into_iter().find(|i| i.id == "load").unwrap().notes.into_iter().map(|n| match n.say { Say::Key(k, _) => k, _ => "" }).collect::<Vec<_>>();
         assert_eq!(says(square(-6.0, false).replace("F1200", "F120")), ["load.warn.rub"]);

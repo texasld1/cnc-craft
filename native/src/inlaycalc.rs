@@ -58,6 +58,18 @@ pub struct Set {
     pub m_clear_tool: String,
     pub m_clear_tool2: String,
     pub cutout: bool,
+    /// cut out the female piece: "" = no, "rect" = rectangle around the artwork (`f_rect` = width, height, corner radius),
+    /// otherwise the id of an outline on the bed
+    pub f_cut: String,
+    pub f_rect: [f64; 3],
+    /// outline of the male piece: "" = the cleared area, "same" = the outline of the female piece, mirrored
+    pub m_cut: String,
+    /// end mill for cutting out; empty = the clearing bit of the plug
+    pub cut_tool: String,
+    /// what holds the piece at the end: "through" = nothing, `over` mm into the spoilboard; "skin" = `skin` mm stay; "tabs"
+    pub hold: String,
+    pub over: f64,
+    pub skin: f64,
 }
 impl Default for Set {
     fn default() -> Self {
@@ -65,6 +77,7 @@ impl Default for Set {
             fw: 300.0, fh: 200.0, ft: 19.05, fx: 0.0, fy: 0.0, f_place: String::new(), f_off: [0.0; 2], depth: 3.81, gap: 0.508, clear: 1.016, clear_tool: String::new(), clear_tool2: String::new(), v_tool: String::new(),
             mw: 0.0, mh: 0.0, mt: 12.7, margin: 12.7, sides: [12.7; 4], area: "min".into(), place: "center".into(),
             same_v: true, same_clear: true, m_v_tool: String::new(), m_clear_tool: String::new(), m_clear_tool2: String::new(), cutout: true,
+            f_cut: String::new(), f_rect: [0.0; 3], m_cut: String::new(), cut_tool: String::new(), hold: "through".into(), over: 0.254, skin: 0.508,
         }
     }
 }
@@ -88,6 +101,27 @@ impl Set {
     }
     pub fn male_clear2(&self) -> &str {
         if self.same_clear { &self.clear_tool2 } else { &self.m_clear_tool2 }
+    }
+    /// the end mill that cuts the pieces out
+    pub fn cut_bit(&self) -> &str {
+        if self.cut_tool.is_empty() { self.male_clear() } else { &self.cut_tool }
+    }
+    /// is the male piece cut out? Only if there is board around it, or if its outline is no plain rectangle
+    pub fn cuts_male(&self, l: &Layout) -> bool {
+        self.cutout && (l.rim || self.m_cut == "same")
+    }
+    /// The male piece gets the outline of the female one: then the floor around the plug has to reach as far as this outline
+    pub fn follow_outline(&mut self, art: &Art, outline: Option<&[P]>) {
+        if self.m_cut != "same" {
+            return;
+        }
+        let Some(b) = outline.filter(|_| self.cutout).and_then(ext_of) else {
+            self.m_cut.clear();
+            return;
+        };
+        self.area = "custom".into();
+        // left and right change places
+        self.sides = [b[2] - art.min[0] - art.size[0], art.min[0] - b[0], art.min[1] - b[1], b[3] - art.min[1] - art.size[1]].map(|v| (v * 1e4).round() / 1e4);
     }
     /// lower left corner of artwork of this size on the female bed; `now` = where it lies
     pub fn female_at(&self, size: P, now: P) -> P {
@@ -264,6 +298,125 @@ pub fn thin_parts(art: &Art, v: &Value, gap: f64, hold: f64) -> usize {
         .count()
 }
 
+// ------------------------------------------------------------------ cutting the pieces out
+
+/// x0, y0, x1, y1 of an outline
+fn ext_of(l: &[P]) -> Option<[f64; 4]> {
+    (l.len() >= 3).then(|| l.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |m, p| [m[0].min(p[0]), m[1].min(p[1]), m[2].max(p[0]), m[3].max(p[1])]))
+}
+/// Outlines on the bed that lie around the artwork, the smallest first: (id, width and height in mm, already set to be cut out)
+pub fn around(bed: &[Value], art: &Art, ids: &[String]) -> Vec<(String, P, bool)> {
+    let mut out: Vec<(String, P, bool)> = bed
+        .iter()
+        .filter(|s| usable(s) && !ids.iter().any(|i| i == id_of(s)) && !id_of(s).is_empty())
+        // a rectangle this program made for the cut-out is offered as "rectangle"
+        .filter(|s| tag_of(s).is_none() || s.pointer("/inlay/own").is_some())
+        .filter_map(|s| {
+            let l = outline(s);
+            let b = ext_of(&l)?;
+            let holds = b[0] <= art.min[0] + 0.01 && b[1] <= art.min[1] + 0.01 && b[2] >= art.min[0] + art.size[0] - 0.01 && b[3] >= art.min[1] + art.size[1] - 0.01;
+            (holds && art.loops.iter().all(|a| a.first().is_none_or(|p| point_in_poly(p[0], p[1], &l)))).then(|| (id_of(s).to_string(), [b[2] - b[0], b[3] - b[1]], libdata::text(s, "millingMode") == "outside"))
+        })
+        .collect();
+    out.sort_by(|a, b| (a.1[0] * a.1[1]).total_cmp(&(b.1[0] * b.1[1])));
+    out
+}
+/// rectangle with round corners, counter-clockwise from the lower left
+fn round_rect(b: [f64; 4], r: f64) -> Vec<P> {
+    let r = r.clamp(0.0, ((b[2] - b[0]).min(b[3] - b[1]) / 2.0).max(0.0));
+    if r < 0.01 {
+        return vec![[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]];
+    }
+    const N: usize = 16;
+    let mid = [(b[0] + r, b[1] + r, 2.0), (b[2] - r, b[1] + r, 3.0), (b[2] - r, b[3] - r, 0.0), (b[0] + r, b[3] - r, 1.0)];
+    mid.iter()
+        .flat_map(|&(x, y, q)| (0..=N).map(move |i| (q + i as f64 / N as f64) * std::f64::consts::FRAC_PI_2).map(move |a| [x + r * a.cos(), y + r * a.sin()]))
+        .collect()
+}
+/// The outline along which the female piece is cut out (mm on its bed). `raw` = where the artwork lies on the bed now, `art` = the
+/// artwork at its place: an outline of the drawing moves along
+pub fn female_outline(set: &Set, bed: &[Value], raw: P, art: &Art) -> Option<Vec<P>> {
+    match set.f_cut.as_str() {
+        "" => None,
+        "rect" => {
+            let c = [art.min[0] + art.size[0] / 2.0, art.min[1] + art.size[1] / 2.0];
+            let [w, h, r] = set.f_rect;
+            (w > 0.0 && h > 0.0).then(|| round_rect([c[0] - w / 2.0, c[1] - h / 2.0, c[0] + w / 2.0, c[1] + h / 2.0], r))
+        }
+        id => {
+            let d = [art.min[0] - raw[0], art.min[1] - raw[1]];
+            bed.iter().find(|s| id_of(s) == id && usable(s)).map(|s| outline(s).iter().map(|p| [p[0] + d[0], p[1] + d[1]]).collect())
+        }
+    }
+}
+/// the same outline on the male bed, mirrored like the plug
+fn mirrored(o: &[P], art: &Art, at: P) -> Vec<P> {
+    o.iter().rev().map(|p| [art.min[0] + art.size[0] - p[0] + at[0], p[1] - art.min[1] + at[1]]).collect()
+}
+/// outline of the male piece on its bed
+pub fn male_outline(set: &Set, art: &Art, l: &Layout, female: Option<&[P]>) -> Vec<P> {
+    match female.filter(|_| set.m_cut == "same") {
+        Some(o) => mirrored(o, art, l.art),
+        None => round_rect(l.area, 0.0),
+    }
+}
+const OTHER_KEYS: [&str; 8] = ["ops", "millStart", "restToolId", "vClearToolId", "vClearToolId2", "vStart", "vCenter", "vArea"];
+const HOLD_KEYS: [&str; 8] = ["tabMode", "tabN", "tabLen", "tabH", "tabPts", "skinH", "skinCut", "skinFeed"];
+/// Values of a cut through a board of this thickness
+fn cut_values(s: &mut Value, set: &Set, thick: f64, id: &str) {
+    let bit = set.cut_bit();
+    if libdata::text(s, "toolId") != bit {
+        drop_keys(s, &["cutData", "stepCut"]);
+    }
+    drop_keys(s, &HOLD_KEYS);
+    drop_keys(s, &OTHER_KEYS);
+    put(s, "millingMode", json!("outside"));
+    put(s, "millingDepth", json!(-(thick + if set.hold == "skin" { 0.0 } else { set.over.max(0.0) })));
+    set_tool(s, "toolId", bit);
+    match set.hold.as_str() {
+        "skin" => put(s, "skinH", json!(set.skin)),
+        "tabs" => {
+            for (k, v) in [("tabMode", json!("auto")), ("tabN", json!(4)), ("tabLen", json!(6)), ("tabH", json!((thick / 3.0).clamp(0.8, 2.0)))] {
+                put(s, k, v);
+            }
+        }
+        _ => {}
+    }
+    put(s, "inlay", tag(id, "c"));
+}
+/// Cut-out of the female piece on its bed: make it, change it or take it back. An outline of the drawing remembers what it was
+pub fn female_cut(bed: &mut Vec<Value>, set: &Set, art: &Art, id: &str, seed: &mut u64) {
+    let mine = |s: &Value| tag_of(s) == Some((id, "c"));
+    let own = |s: &Value| s.pointer("/inlay/own").is_some();
+    let old = bed.iter().find(|s| mine(s) && !own(s)).cloned();
+    bed.retain(|s| !(mine(s) && !own(s)));
+    for s in bed.iter_mut().filter(|s| mine(s) && id_of(s) != set.f_cut) {
+        let was = s["inlay"]["own"].clone();
+        drop_keys(s, &["inlay", "millingMode", "millingDepth", "toolId", "cutData", "stepCut"]);
+        drop_keys(s, &HOLD_KEYS);
+        for (k, v) in was.as_object().into_iter().flatten() {
+            put(s, k, v.clone());
+        }
+    }
+    if set.f_cut == "rect" {
+        let Some(o) = female_outline(set, &[], art.min, art) else { return };
+        let mut s = polyline(new_id(seed), px_points(&o), json!({}));
+        if let Some(c) = old.filter(|o| libdata::text(o, "toolId") == set.cut_bit()).as_ref().and_then(|o| o.get("cutData")) {
+            put(&mut s, "toolId", json!(set.cut_bit()));
+            put(&mut s, "cutData", c.clone());
+        }
+        cut_values(&mut s, set, set.ft, id);
+        bed.push(s);
+    } else if let Some(s) = bed.iter_mut().find(|s| !set.f_cut.is_empty() && id_of(s) == set.f_cut && usable(s)) {
+        let was = s.pointer("/inlay/own").cloned().unwrap_or_else(|| {
+            let keys = ["millingMode", "millingDepth", "toolId", "cutData", "stepCut"].iter().chain(&HOLD_KEYS).chain(&OTHER_KEYS);
+            Value::Object(keys.filter_map(|k| Some((k.to_string(), s.get(*k)?.clone()))).collect())
+        });
+        cut_values(s, set, set.ft, id);
+        s["inlay"]["own"] = was;
+    }
+}
+
 // ------------------------------------------------------------------ layout of the male bed
 
 /// Where the plug lies on its board (mm on the male bed)
@@ -291,6 +444,18 @@ pub fn layout(set: &Set, art: P) -> Layout {
     let area = if set.area == "all" { [0.0, 0.0, set.mw, set.mh] } else { [at[0] - m[0], at[1] - m[2], at[0] + art[0] + m[1], at[1] + art[1] + m[3]] };
     let rim = area[0] > 0.5 || area[1] > 0.5 || set.mw - area[2] > 0.5 || set.mh - area[3] > 0.5;
     Layout { art: at, area, rim }
+}
+
+/// How far the centre of the end mill runs past the edge of the male board (mm)
+pub fn over_edge(set: &Set, tools: &[Value]) -> f64 {
+    tool(tools, set.male_clear()).map(|t| libdata::num(t, "diameter") / 2.0).filter(|r| *r > 0.0).unwrap_or(2.0)
+}
+/// The outline for the centre of the end mill. Where the cleared area ends at the edge of the board, the bit goes past it: a board is
+/// never exactly as big as its number, and with the centre only on the edge posts stay at the corners
+fn past_edge(set: &Set, l: &Layout, tools: &[Value]) -> [f64; 4] {
+    let (o, a) = (over_edge(set, tools), l.area);
+    let out = |gap: f64| if gap <= 0.5 { gap.max(0.0) + o } else { 0.0 };
+    [a[0] - out(a[0]), a[1] - out(a[1]), a[2] + out(set.mw - a[2]), a[3] + out(set.mh - a[3])]
 }
 
 // ------------------------------------------------------------------ checks
@@ -357,7 +522,7 @@ pub fn check_female(set: &Set, art: &Art, tools: &[Value], bed: P) -> Vec<Note> 
     }
     let (x1, y1) = (art.min[0] + art.size[0], art.min[1] + art.size[1]);
     if art.min[0] < set.fx - 0.01 || art.min[1] < set.fy - 0.01 || x1 > set.fx + set.fw + 0.01 || y1 > set.fy + set.fh + 0.01 {
-        out.push(err("inlay.e.sizeF", &[("w", set.fw), ("h", set.fh)]));
+        out.push(err("inlay.e.sizeF", &[("w", set.fw), ("h", set.fh), ("aw", art.size[0]), ("ah", art.size[1])]));
     }
     if set.fx + set.fw > bed[0] + 0.01 || set.fy + set.fh > bed[1] + 0.01 {
         out.push(warn("inlay.e.bedF", &[("w", bed[0]), ("h", bed[1])]));
@@ -379,7 +544,53 @@ pub fn check_female(set: &Set, art: &Art, tools: &[Value], bed: P) -> Vec<Note> 
     }
     flute(&mut out, tools, &set.clear_tool, set.depth, true);
     second(&mut out, tools, &set.clear_tool, &set.clear_tool2, set.depth);
+    if !set.f_cut.is_empty() {
+        cut_bit(&mut out, tools, set, set.ft);
+    }
     out
+}
+/// Does the outline of the finished piece fit on the board? (x0, y0, x1, y1 are measured on the bed)
+pub fn check_outline(set: &Set, outline: &[P]) -> Option<Note> {
+    let b = ext_of(outline)?;
+    let (w, h) = (b[2] - b[0], b[3] - b[1]);
+    let sizes = [("w", w), ("h", h), ("bw", set.fw), ("bh", set.fh)];
+    if w > set.fw + 0.01 || h > set.fh + 0.01 {
+        Some(warn("inlay.e.outBig", &sizes))
+    } else if b[0] < set.fx - 0.01 || b[1] < set.fy - 0.01 || b[2] > set.fx + set.fw + 0.01 || b[3] > set.fy + set.fh + 0.01 {
+        Some(warn("inlay.e.outOff", &sizes))
+    } else {
+        None
+    }
+}
+/// Where in the wizard a finding can be put right: step and group of fields; None = in the drawing. `male` = a check of the plug
+pub fn place_of(n: &Note, set: &Set, male: bool) -> Option<(usize, &'static str)> {
+    let size = |k: &str| n.mm.iter().find(|v| v.0 == k).map_or(0.0, |v| v.1);
+    Some(match n.key {
+        "inlay.e.depth" | "inlay.e.gap" | "inlay.e.gapSmall" | "inlay.e.clear" | "inlay.e.clearSmall" => (0, "set"),
+        "inlay.e.thickF" | "inlay.e.thinF" | "inlay.e.bedF" | "inlay.e.outBig" => (0, "mat"),
+        "inlay.e.sizeF" if size("aw") > set.fw + 0.01 || size("ah") > set.fh + 0.01 => (0, "mat"),
+        "inlay.e.sizeF" | "inlay.e.outOff" => (0, "place"),
+        "inlay.e.thickM" | "inlay.e.backing" | "inlay.e.sizeM" | "inlay.e.bedM" => (1, "mat"),
+        "inlay.e.margin" => (1, "area"),
+        "inlay.e.rim" => (1, "cut"),
+        "inlay.e.cutTool" | "inlay.e.cutFlute" => (usize::from(male), "cut"),
+        "inlay.e.noV" | "inlay.e.taper" | "inlay.e.vShort" | "inlay.e.thin" => (usize::from(male && !set.same_v), "tools"),
+        "inlay.e.vDiffer" => (1, "tools"),
+        "inlay.e.flute" | "inlay.e.notFlat" | "inlay.e.noClear" | "inlay.e.second" => (usize::from(male && !set.same_clear), "tools"),
+        _ => return None,
+    })
+}
+/// Can this end mill cut the board out?
+fn cut_bit(out: &mut Vec<Note>, tools: &[Value], set: &Set, thick: f64) {
+    match tool(tools, set.cut_bit()) {
+        Some(t) if is_flat(t) => {
+            let f = libdata::num(t, "fluteLen");
+            if f > 0.0 && f + EPS < thick {
+                out.push(warn("inlay.e.cutFlute", &[("f", f), ("d", thick)]));
+            }
+        }
+        _ => out.push(err("inlay.e.cutTool", &[])),
+    }
 }
 /// Can the second end mill follow the first one? If not, it is left out
 fn second(out: &mut Vec<Note>, tools: &[Value], first: &str, id: &str, depth: f64) {
@@ -454,15 +665,14 @@ pub fn check_male(set: &Set, art: &Art, tools: &[Value], bed: P) -> Vec<Note> {
         }
     }
     let l = layout(set, art.size);
-    let cut = set.cutout && l.rim;
     if !(set.same_clear && set.male_clear().is_empty()) {
-        flute(&mut out, tools, set.male_clear(), if cut { set.mt } else { set.total() }, !set.same_clear);
+        flute(&mut out, tools, set.male_clear(), set.total(), !set.same_clear);
     }
     if !(set.same_clear && set.male_clear2().is_empty()) {
         second(&mut out, tools, set.male_clear(), set.male_clear2(), set.total());
     }
-    if cut && tool(tools, set.male_clear()).is_none() {
-        out.push(err("inlay.e.cutTool", &[]));
+    if set.cuts_male(&l) {
+        cut_bit(&mut out, tools, set, set.mt);
     }
     if l.rim && !set.cutout {
         out.push(warn("inlay.e.rim", &[]));
@@ -683,8 +893,8 @@ pub fn make_female(s: &mut Value, set: &Set, id: &str) {
     put(s, "inlay", tag(id, "f"));
 }
 
-fn rect_points(a: [f64; 4]) -> Vec<Value> {
-    [[a[0], a[1]], [a[2], a[1]], [a[2], a[3]], [a[0], a[3]]].iter().map(|p| json!({ "x": p[0] * MM_TO_PX, "y": p[1] * MM_TO_PX })).collect()
+fn px_points(l: &[P]) -> Vec<Value> {
+    l.iter().map(|p| json!({ "x": p[0] * MM_TO_PX, "y": p[1] * MM_TO_PX })).collect()
 }
 fn polyline(id: String, points: Vec<Value>, extra: Value) -> Value {
     let mut s = json!({ "id": id, "type": "polyline", "points": points, "closed": true, "x": 0, "y": 0, "w": 0, "h": 0, "rotation": 0 });
@@ -697,7 +907,7 @@ fn polyline(id: String, points: Vec<Value>, extra: Value) -> Value {
 
 /// The male bed: outline of the cleared area (with the link), mirrored plugs, cut-out. `old` = the pieces made before: their
 /// feeds stay as long as the bit is the same, and an outline drawn by hand stays too
-pub fn make_male(art: &Art, set: &Set, tools: &[Value], id: &str, female: &[&Value], old: &[Value], seed: &mut u64) -> Vec<Value> {
+pub fn make_male(art: &Art, set: &Set, tools: &[Value], id: &str, female: &[&Value], outline: Option<&[P]>, old: &[Value], seed: &mut u64) -> Vec<Value> {
     let l = layout(set, art.size);
     let of = |part: &str| old.iter().find(|s| tag_of(s).is_some_and(|t| t.1 == part));
     // values of a bit chosen by hand for the old pieces
@@ -756,10 +966,10 @@ pub fn make_male(art: &Art, set: &Set, tools: &[Value], id: &str, female: &[&Val
         Some(pts.iter().map(|q| json!({ "x": f(q, "x") + d[0], "y": f(q, "y") + d[1] })).collect::<Vec<_>>())
     });
     let own = by_hand.is_some();
-    let area = by_hand.unwrap_or_else(|| rect_points(l.area));
+    let area = by_hand.unwrap_or_else(|| px_points(&round_rect(past_edge(set, &l, tools), 0.0)));
     let mut extra = Value::Object(milled);
     put(&mut extra, "vArea", json!("bound"));
-    let mut bound = polyline(new_id(seed), area.clone(), extra);
+    let mut bound = polyline(new_id(seed), area, extra);
     keep(&mut bound, of("m"));
     let mut link = tag(id, "b");
     link["set"] = serde_json::to_value(set).unwrap_or(Value::Null);
@@ -772,17 +982,17 @@ pub fn make_male(art: &Art, set: &Set, tools: &[Value], id: &str, female: &[&Val
     put(&mut bound, "inlay", link);
     let mut out = vec![bound];
     out.extend(plugs);
-    if set.cutout && l.rim && !set.male_clear().is_empty() {
+    if set.cuts_male(&l) && !set.cut_bit().is_empty() {
         // on the outline itself: everything inside is already cleared, the groove runs outside of it
-        let mut c = polyline(
-            new_id(seed),
-            area,
-            json!({ "millingMode": "outside", "millingDepth": -(set.mt + 0.3), "toolId": set.male_clear(), "groupId": group, "inlay": tag(id, "c"),
-                "tabMode": "auto", "tabN": 4, "tabLen": 6, "tabH": (set.backing() / 2.0).clamp(0.8, 2.0) }),
-        );
+        let mut c = polyline(new_id(seed), px_points(&male_outline(set, art, &l, outline)), json!({ "toolId": set.cut_bit(), "groupId": group }));
         if let Some(was) = of("c") {
             keep(&mut c, Some(was));
-            for k in ["tabMode", "tabN", "tabLen", "tabH", "tabPts", "skinH", "skinCut"] {
+        }
+        cut_values(&mut c, set, set.mt, id);
+        // tabs moved by hand stay as long as the wizard is not asked for something else
+        let same_hold = of("b").is_some_and(|b| hold_of(&b["inlay"]["set"]) == set.hold);
+        if let Some(was) = of("c").filter(|_| same_hold) {
+            for k in HOLD_KEYS {
                 match was.get(k) {
                     Some(v) => put(&mut c, k, v.clone()),
                     None => drop_keys(&mut c, &[k]),
@@ -792,6 +1002,11 @@ pub fn make_male(art: &Art, set: &Set, tools: &[Value], id: &str, female: &[&Val
         out.push(c);
     }
     out
+}
+
+/// How the piece is held, from stored settings; older versions always left tabs
+fn hold_of(set: &Value) -> &str {
+    set.get("hold").and_then(Value::as_str).unwrap_or("tabs")
 }
 
 // ------------------------------------------------------------------ the linked operation
@@ -832,7 +1047,8 @@ pub fn links(p: &Project, tools: &[Value]) -> Vec<Link> {
                 continue;
             }
             let link = &b["inlay"];
-            let set: Set = serde_json::from_value(link["set"].clone()).unwrap_or_default();
+            let mut set: Set = serde_json::from_value(link["set"].clone()).unwrap_or_default();
+            set.hold = hold_of(&link["set"]).to_string();
             let sig = |k: &str| serde_json::from_value::<Vec<[f64; 6]>>(link[k].clone()).unwrap_or_default();
             let (f, m) = (parts(p, female, id, "f"), parts(p, male, id, "m"));
             let mut key = m.clone();
@@ -854,6 +1070,20 @@ pub fn links(p: &Project, tools: &[Value]) -> Vec<Link> {
         }
     }
     out
+}
+
+/// Board of the inlay piece on this bed: x, y, width, height, thickness, and whether nothing else lies on the bed
+pub fn board_of(p: &Project, bed: usize) -> Option<([f64; 5], bool)> {
+    let shapes = p.beds.get(bed)?;
+    let link = |s: &Value| Some(serde_json::from_value::<Set>(s.get("inlay")?.get("set")?.clone()).ok()?);
+    let ids: HashSet<&str> = shapes.iter().filter_map(|s| tag_of(s).map(|t| t.0)).collect();
+    // several inlays on one bed: which board counts cannot be told
+    let id = ids.iter().next().filter(|_| ids.len() == 1)?;
+    if let Some(s) = shapes.iter().find(|s| tag_of(s).is_some_and(|t| t.1 == "b")).and_then(link) {
+        return (s.mw > 0.0 && s.mh > 0.0).then(|| ([0.0, 0.0, s.mw, s.mh, s.mt], shapes.iter().all(|s| tag_of(s).is_some())));
+    }
+    let s = p.beds.iter().flatten().find(|s| tag_of(s) == Some((id, "b"))).and_then(link)?;
+    (s.fw > 0.0 && s.fh > 0.0).then_some(([s.fx, s.fy, s.fw, s.fh, s.ft], false))
 }
 
 /// The end mills of these shapes, if all have the same ones
@@ -885,6 +1115,10 @@ pub fn taken_over(p: &Project, l: &Link) -> Set {
         }
         set.clear_tool = libdata::text(s, "vClearToolId").to_string();
         set.clear_tool2 = libdata::text(s, "vClearToolId2").to_string();
+    }
+    // the outline for the cut-out was deleted
+    if !matches!(set.f_cut.as_str(), "" | "rect") && !p.beds[l.female].iter().any(|s| id_of(s) == set.f_cut) {
+        set.f_cut.clear();
     }
     // the pocket was moved on the bed: it stays there
     let own: Vec<Value> = f.iter().map(|s| (*s).clone()).collect();
@@ -935,13 +1169,18 @@ pub fn build(ed: &mut Editor, p: &mut Project, set: &Set, src: &BTreeSet<usize>,
     let art: Vec<Value> = list.iter().map(|&i| p.beds[female][i].clone()).collect();
     let refs: Vec<&Value> = art.iter().collect();
     let read = Art::read(&refs);
+    let cut = female_outline(set, &p.beds[female], read.min, &read);
+    let mut set = set.clone();
+    set.follow_outline(&read, cut.as_deref());
+    let set = &set;
+    female_cut(&mut p.beds[female], set, &read, &id, &mut ed.seed);
     let male = match link {
         Some(l) => l.male,
         None => p.add_bed(),
     };
     let mine = |s: &Value| tag_of(s).is_some_and(|t| t.0 == id && t.1 != "f");
     let old: Vec<Value> = p.beds[male].iter().filter(|s| mine(s)).cloned().collect();
-    let new = make_male(&read, set, tools, &id, &refs, &old, &mut ed.seed);
+    let new = make_male(&read, set, tools, &id, &refs, cut.as_deref(), &old, &mut ed.seed);
     p.beds[male].retain(|s| !mine(s));
     p.beds[male].extend(new);
     ed.record_beds(p, before);

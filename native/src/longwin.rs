@@ -686,7 +686,7 @@ fn long_ui(ctx: &egui::Context, tx: &Texts, w: &mut LongWin) -> (Vec<Act>, bool)
                         ui.end_row();
                     }
                     ui.label(tx.t("long.pinTool"));
-                    let label = |x: &Value| format!("{} · Ø{}", js_string(x.get("name").unwrap_or(&Value::Null)), js_string(x.get("diameter").unwrap_or(&Value::Null)));
+                    let label = |x: &Value| format!("{} · {}", js_string(x.get("name").unwrap_or(&Value::Null)), crate::unitfld::dia(crate::libdata::num(x, "diameter")));
                     let now = l.tools.iter().find(|x| s_of(x, "id") == l.o.tool).map(label).unwrap_or_default();
                     let mut chosen = None;
                     egui::ComboBox::from_id_salt("long-tool").selected_text(now).width(180.0).show_ui(ui, |ui| {

@@ -243,7 +243,7 @@ pub fn tool_label(t: &Tool) -> String {
     }
     s += if t.name.is_empty() { "?" } else { &t.name };
     if let Some(d) = t.d {
-        s += &format!(" · Ø {} mm", crate::units::fmt_len_short(d, 3.0, false));
+        s += &format!(" · {}", if crate::unitfld::inch() { crate::unitfld::dia_note(d) } else { format!("Ø {} mm", crate::units::fmt_len_short(d, 3.0, false)) });
     }
     s
 }
@@ -549,7 +549,8 @@ impl Flow {
                     return Err(E::Cancel);
                 }
                 if a == "skip" {
-                    // Nutzer hat selbst genullt – alte Referenz passt nicht mehr
+                    // Nutzer hat selbst genullt – alte Referenz passt nicht mehr. The window said that the job goes on then
+                    onward = true;
                     let mut g = self.sh.lock();
                     g.ref_z = None;
                     g.drift_ref = None;
@@ -585,6 +586,7 @@ impl Flow {
                     return Err(E::Cancel);
                 }
                 if a == "skip" {
+                    onward = true;
                     let mut g = self.sh.lock();
                     g.ref_z = None;
                     g.drift_ref = None;
@@ -610,9 +612,11 @@ impl Flow {
                     self.log(self.tv("pr.plateDone", &[("d", js_num(plate))]));
                     let ok = self.io.lift_up(&self.s, true);
                     self.must(ok, "lift")?;
-                    if self.wait_user("waitRemove", "") == "cancel" {
+                    // plate off, everything clear: one question, then the job goes on
+                    if self.wait_user("waitRemove", "") != "go" {
                         return Err(E::Cancel);
                     }
+                    onward = true;
                     break;
                 }
                 a = self.wait_user("failed", &self.t("tc.err.measure"));
@@ -663,6 +667,7 @@ impl Flow {
             }
         };
         let mut a = "go".to_string();
+        let mut skipped = false;
         if !sensor {
             self.set_state("travel", "");
             let ok = self.move_xy(self.sn("tcX"), self.sn("tcY"))?;
@@ -675,6 +680,7 @@ impl Flow {
             }
             if a == "skip" {
                 self.log(self.t("dr.log.skipped")); // Z bleibt, wie es ist
+                skipped = true;
                 break;
             }
             if !sensor && self.contact() {
@@ -733,16 +739,14 @@ impl Flow {
             self.log(self.tv("dr.log.delta", &[("d", to_fixed(delta, 3))]));
             break;
         }
-        if !sensor && self.wait_user("waitRemove", "") == "cancel" {
+        // Handtaster: man steht ohnehin an der Maschine – erst nach EINER Bestätigung weiter; Sensor: läuft allein weiter
+        if !sensor && !skipped && self.wait_user("waitRemove", "") != "go" {
             return Err(E::Cancel);
         }
         self.set_state("returning", "");
         self.return_to(&start)?;
         self.io.stop_guard();
-        // Handtaster: man steht ohnehin an der Maschine – erst nach Bestätigung weiter; Sensor: läuft allein weiter
-        if !sensor && self.wait_user("waitResume", "") != "go" {
-            return Err(E::Cancel);
-        }
+        self.bail()?;
         if !sp.is_empty() {
             let ok = self.spindle_restart(&sp, &gc, 3.0);
             self.must(ok, "spindle")?;
@@ -1022,12 +1026,12 @@ mod tests {
         wait_for(&sh, "waitPlate", &h);
         assert_eq!(b.lines(), v(&["G21", "$G", "M5", "$$", "$J=G53 G21 Z-2.000 F1500"]));
         sh.answer("go");
+        // one question at the end: plate off and everything clear, then it goes on by itself
         wait_for(&sh, "waitRemove", &h);
-        sh.answer("go");
-        wait_for(&sh, "waitResume", &h);
-        assert!(!link.watch.guard().on, "guard off before the user resumes");
+        assert!(!b.lines().iter().any(|l| l == "G1 X5 F600"));
         sh.answer("go");
         join(h);
+        assert!(!link.watch.guard().on, "guard off before the job goes on");
         job_done(&mut link);
         let wco = b.wco()[2];
         let back = format!("$J=G53 G21 Z{} F1500", to_fixed(35.0 + wco, 3));
@@ -1073,8 +1077,6 @@ mod tests {
         wait_for(&sh, "waitPlate", &h);
         assert_eq!(sh.lock().spindle, "M3 S12000");
         sh.answer("skip");
-        wait_for(&sh, "waitResume", &h);
-        sh.answer("go");
         join(h);
         job_done(&mut link);
         let want = v(&["G21", "M3 S12000", "$G", "M5", "$$", "$J=G53 G21 Z-2.000 F1500", "$J=G53 G21 Z-5.000 F1500", "M3 S12000", "G4 P2", "G1 X5 F600"]);

@@ -818,7 +818,7 @@ impl App {
         }
         if let Some(i) = switch_to {
             let added = i >= infos.len();
-            self.bed_switch(i);
+            self.bed_go(i);
             if added {
                 // neues Bett: alle Betten zeigen (fit_all in src-ui/bedst.rs)
                 self.view.fit = true;

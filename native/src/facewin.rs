@@ -300,7 +300,7 @@ impl Face {
     /// Liste der Werkzeuge: „Name · ØD · Art“
     pub fn tool_label(t: &Value, tx: &Texts) -> String {
         let s = |k: &str| t.get(k).map(js_string).unwrap_or_else(|| "undefined".into());
-        format!("{} · Ø{} · {}", s("name"), s("diameter"), tx.t(&format!("tl.type.{}", s("type"))))
+        format!("{} · {} · {}", s("name"), crate::unitfld::dia(crate::libdata::num(t, "diameter")), tx.t(&format!("tl.type.{}", s("type"))))
     }
 }
 

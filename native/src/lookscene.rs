@@ -12,6 +12,7 @@
 //!  - `{"bed": "mill"}` neues Bett dieser Art und dorthin, `{"bed": 1}` zurück zu Bett 1
 //!  - `{"nodes": "mandalaSet"}`, `{"wiring": {"board": …, "comp": …}}`, `{"material": "slate"}`, `{"image": "bild.png"}`, `{"relief": "tiefe.tif"}` (Fenster Relief),
 //!    `{"colors": "mug", "set": {"n": 5, "stacked": true, "apart": true}, "insert": true}` Bild farbig nachzeichnen,
+//!    `{"firstTool": true}` (window "First tool"), `{"section": "scl.section", "tab": [1, 2]}` (one section of the panel on the right),
 //!    `{"lathe": 0.7}` (3D, Stelle 0 … 1), `{"menu": "edit"}`, `{"manual": "boxkit", "scroll": 400}` (Seite des Handbuchs), `{"window": "cost"}` oder
 //!    `"jobcheck"`,
 //!    `{"none": true}` (nichts ausgewählt)
@@ -25,6 +26,12 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static MENU: AtomicBool = AtomicBool::new(false);
+static FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Scene `firstTool`: draw the window although nothing is about to start (runui.rs)
+pub(crate) fn first_tool() -> bool {
+    FIRST.load(Ordering::Relaxed)
+}
 
 /// Menü „Bearbeiten“ einmal aufklappen (Szene `menu`)
 pub fn menu(ctx: &egui::Context, r: &egui::Response) {
@@ -85,7 +92,7 @@ impl App {
             self.bed_switch(i);
             self.set_machine_mode(m);
         } else if let Some(n) = s["bed"].as_u64() {
-            self.bed_switch((n as usize).saturating_sub(1).min(self.project.beds.len() - 1));
+            self.bed_go((n as usize).saturating_sub(1).min(self.project.beds.len() - 1));
         } else if let Some(t) = text("nodes") {
             self.mcp_call("run_node_graph", &json!({ "template": t, "only_check": true }))?;
             self.ng_open();
@@ -100,6 +107,15 @@ impl App {
             }
             self.st.page = crate::shell::Page::Setup;
             self.setup.look_wiring(w);
+        } else if s["firstTool"] == true {
+            // the window as it stands before the start; no machine is connected, nothing can be sent
+            self.to_machine();
+            self.st.page = crate::shell::Page::Design;
+            FIRST.store(true, Ordering::Relaxed);
+        } else if let Some(k) = text("section") {
+            crate::rpsect::set_open(k, true, false);
+            self.st.rp_tab = s["tab"][0].as_u64().unwrap_or(1).min(2) as usize;
+            self.st.rp_sub[self.st.rp_tab] = s["tab"][1].as_u64().unwrap_or(0).min(2) as usize;
         } else if text("window") == Some("cost") {
             self.cost_open();
         } else if text("window") == Some("jobcheck") {

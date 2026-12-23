@@ -95,7 +95,7 @@ pub struct ModelCamWin {
 /// Name in der Werkzeug-Auswahl (tools in cam3dw.rs): Name, Durchmesser, Art
 fn tool_label(t: &Value, tx: &Texts) -> String {
     let s = |k: &str| t.get(k).map(crate::jobtext::js_string).unwrap_or_default();
-    format!("{} · Ø{} · {}", crate::simtab::clean_line(&s("name")), s("diameter"), tx.t(&format!("tl.type.{}", s("type"))))
+    format!("{} · {} · {}", crate::simtab::clean_line(&s("name")), crate::unitfld::dia(crate::libdata::num(t, "diameter")), tx.t(&format!("tl.type.{}", s("type"))))
 }
 
 /// Nachbarschaft der Dreiecke im eigenen Faden (bei einem feinen Relief sind es Millionen)

@@ -746,7 +746,7 @@ pub(crate) fn store_keys(app: &mut App, pairs: &[(&str, String)]) {
 /// Text des Werkzeugs für Listen: "T1 · Ø3 · Name" (toolLabel)
 pub(crate) fn tool_label(tools: &[Value], i: usize) -> String {
     let t = &tools[i];
-    format!("T{} · Ø{} · {}", i + 1, libdata::fmt(libdata::num(t, "diameter")), libdata::text(t, "name"))
+    format!("T{} · {} · {}", i + 1, crate::unitfld::dia(libdata::num(t, "diameter")), libdata::text(t, "name"))
 }
 /// Farbe des Werkzeugs nach Nummer (toolColor)
 pub(crate) fn tool_color(i: usize) -> egui::Color32 {

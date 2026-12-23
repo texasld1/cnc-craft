@@ -70,6 +70,18 @@ pub fn load(st: &Settings) {
 pub fn inch() -> bool {
     INCH.with(|c| c.get())
 }
+/// diameter of a bit for lists: "Ø6.35" or "Ø0.25 in"
+pub fn dia(mm: f64) -> String {
+    if inch() { crate::units::fmt_dia(mm, true) } else { format!("Ø{}", crate::libdata::fmt(mm)) }
+}
+/// The same in inches for a diameter from a note in the G-code. There it stands with one decimal in mm (6.35 → 6.3): if a bit in
+/// 1/64 inch steps is meant, its real size, not "0.248 in"
+pub fn dia_note(mm: f64) -> String {
+    const STEP: f64 = 25.4 / 64.0;
+    let near = (mm / STEP).round() * STEP;
+    let short = ((mm * 10.0).round() / 10.0 - mm).abs() < 1e-9 && mm.fract() != 0.0;
+    crate::units::fmt_dia(if short && (near - mm).abs() < 0.0505 { near } else { mm }, true)
+}
 pub fn set(inch: bool) {
     INCH.with(|c| c.set(inch));
 }
@@ -326,6 +338,13 @@ pub fn fmt_len(mm: f64, decimals: f64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_bit_from_a_note_shows_its_real_size() {
+        let d = [(6.3, "Ø0.25 in"), (6.4, "Ø0.25 in"), (3.2, "Ø0.125 in"), (3.1, "Ø0.122 in"), (12.7, "Ø0.5 in"), (6.0, "Ø0.2362 in"), (6.35, "Ø0.25 in"), (3.0, "Ø0.1181 in")];
+        for (mm, t) in d {
+            assert_eq!(super::dia_note(mm), t, "{mm}");
+        }
+    }
     #[test]
     fn labels_like_units_ts() {
         assert_eq!(unit_label("Breite (mm)", true).as_deref(), Some("Breite (in)"));

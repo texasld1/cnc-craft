@@ -195,6 +195,25 @@ pub fn others_cached(p: &Project, light: bool, memo: &mut Vec<Option<BedLines>>)
     (segs, beds)
 }
 
+/// What is shown after going to a bed: its design with some room around it, at least 60 mm; an empty bed as a whole
+fn zoom_box(shapes: &[Value], bed: [f64; 2]) -> [f64; 4] {
+    let whole = [0.0, 0.0, bed[0] * MM_TO_PX, bed[1] * MM_TO_PX];
+    let Some(s) = crate::shapes::group_bounds(shapes).filter(|s| [s.min_x, s.min_y, s.max_x, s.max_y].iter().all(|v| v.is_finite())) else { return whole };
+    let (w, h) = (s.max_x - s.min_x, s.max_y - s.min_y);
+    let pad = |v: f64| (v * 0.08).max((60.0 * MM_TO_PX - v) / 2.0);
+    let (x, y) = (pad(w), pad(h));
+    [s.min_x - x, s.min_y - y, s.max_x + x, s.max_y + y]
+}
+/// Piece of an inlay on this bed: text key of its sign ("Pocket" / "Plug – mirrored")
+fn inlay_sign(shapes: &[Value]) -> Option<&'static str> {
+    let part = |p: &str| shapes.iter().any(|s| crate::inlaycalc::tag_of(s).is_some_and(|t| t.1 == p));
+    if part("b") {
+        Some("inlay.signM")
+    } else {
+        part("f").then_some("inlay.signF")
+    }
+}
+
 fn done_of(p: &Project, i: usize) -> bool {
     p.bed_entry(i).and_then(|b| b.get("done")) == Some(&Value::Bool(true))
 }
@@ -285,6 +304,7 @@ impl App {
 
     /// „Alles zeigen“ wie zoom_fit der App: alle Betten (oben Platz für die Namen) und die Formen des aktiven Bettes
     fn fit_box(&mut self) {
+        let design = self.view.take_zoom_bed();
         let p = &self.project;
         let b = if p.beds.len() > 1 {
             all_bounds(p.beds.len(), p.active, p.bed, is_split(p, p.active))
@@ -293,6 +313,7 @@ impl App {
         };
         let shown: Vec<Value> = p.shapes().iter().filter(|s| !not_shown(s)).cloned().collect();
         let b = match crate::shapes::group_bounds(&shown) {
+            _ if design => zoom_box(&shown, p.bed),
             Some(s) if [s.min_x, s.min_y, s.max_x, s.max_y].iter().all(|v| v.is_finite()) => [b[0].min(s.min_x), b[1].min(s.min_y), b[2].max(s.max_x), b[3].max(s.max_y)],
             _ => b,
         };
@@ -335,7 +356,19 @@ impl App {
             let at = self.view.to_screen(vr, o[0] as f32, o[1] as f32 + bh);
             // so breit ist das Bett auf dem Bildschirm: breiter darf der Name nicht werden (sonst überdecken sich die Namen)
             let room = self.view.to_screen(vr, o[0] as f32 + bw, o[1] as f32 + bh).x - at.x;
-            let base = pos2(at.x, at.y - 8.0);
+            let mut base = pos2(at.x, at.y - 8.0);
+            // the bed one works on: its name stays in sight when only a part of it is shown
+            let low = self.view.to_screen(vr, o[0] as f32, o[1] as f32);
+            let (left, top) = if self.view.rulers { (30.0, 40.0) } else { (8.0, 20.0) };
+            let pinned = i == a && (base.x < vr.min.x + left || base.y < vr.min.y + top) && at.x + room > vr.min.x + 120.0 && low.y > vr.min.y + 60.0;
+            let room = if pinned {
+                let x = base.x.max(vr.min.x + left);
+                let room = (at.x + room).min(vr.max.x) - x;
+                base = pos2(x, base.y.max(vr.min.y + top));
+                room
+            } else {
+                room
+            };
             // außerhalb des Bildes oder zu klein für ein Zeichen: nichts malen
             if room < 24.0 || base.x > vr.max.x || base.x + room < vr.min.x || base.y < vr.min.y - 4.0 || base.y > vr.max.y + 20.0 {
                 continue;
@@ -367,8 +400,19 @@ impl App {
                 self.view.grid.labels[i] = Some((key, t.clone()));
                 t
             });
+            let mut end = x + 14.0;
             if !t.is_empty() {
-                p.text(pos2(x + 14.0, base.y), Align2::LEFT_BOTTOM, t, f.clone(), c);
+                end = p.text(pos2(end, base.y), Align2::LEFT_BOTTOM, t, f.clone(), c).max.x;
+            }
+            // pocket or mirrored plug: nobody should have to guess which way round the piece lies
+            if let Some(k) = inlay_sign(&self.project.beds[i]) {
+                let g = p.layout_no_wrap(self.tx.t(k), theme::font(9.8, W::Bold), theme::ON_ACCENT);
+                let mut r = Rect::from_min_size(pos2(end + 8.0, base.y - g.size().y - 2.0), g.size() + Vec2::new(12.0, 4.0));
+                if r.max.x > base.x + room && !pinned {
+                    r = r.translate(Vec2::new(base.x - r.min.x, -16.0)); // no room beside the name: above it
+                }
+                p.rect_filled(r, 5, theme::ACCENT);
+                p.galley(r.center() - g.size() / 2.0, g, theme::ON_ACCENT);
             }
         }
     }
@@ -379,7 +423,8 @@ impl App {
         if n < 2 || self.view.d3.is_some() || is_split(&self.project, a) {
             return false;
         }
-        let Some(i) = bed_at(w[0], w[1], n, a, self.project.bed).filter(|&i| i != a) else { return false };
+        let label = 26.0 / self.view.scale.max(1e-6) as f64;
+        let Some(i) = self.bed_hit(w, label).filter(|&i| i != a) else { return false };
         let tol = 4.0 / self.view.scale.max(1e-6) as f64;
         let on_shape = self.project.shapes().iter().filter(|s| !not_shown(s)).filter_map(crate::shapes::shape_bounds).any(|b| {
             w[0] >= b.min_x - tol && w[0] <= b.max_x + tol && w[1] >= b.min_y - tol && w[1] <= b.max_y + tol
@@ -387,8 +432,26 @@ impl App {
         if on_shape {
             return false;
         }
-        self.bed_switch(i);
+        self.bed_go(i);
         true
+    }
+    /// Bed under a place of the canvas: the bed itself, its name above it (`label` world pixels high) or a shape that hangs over its edge
+    fn bed_hit(&self, w: [f64; 2], label: f64) -> Option<usize> {
+        let (p, n, a) = (&self.project, self.project.beds.len(), self.project.active);
+        bed_at(w[0], w[1], n, a, p.bed).or_else(|| bed_at(w[0], w[1] - label, n, a, p.bed)).or_else(|| {
+            (0..n).filter(|&i| i != a && !is_split(p, i)).find(|&i| {
+                let o = shift_of(i, a, p.bed);
+                p.beds[i].iter().filter(|s| !not_shown(s)).filter_map(crate::shapes::shape_bounds).any(|b| w[0] - o[0] >= b.min_x && w[0] - o[0] <= b.max_x && w[1] - o[1] >= b.min_y && w[1] - o[1] <= b.max_y)
+            })
+        })
+    }
+
+    /// Go to a bed (tab, click on it) and look at its design
+    pub(crate) fn bed_go(&mut self, i: usize) {
+        self.bed_switch(i);
+        if self.project.active == i {
+            self.view.zoom_bed();
+        }
     }
 
     /// Zu einem anderen Bett wechseln (Reiter oder Klick); die Ansicht schiebt grid_frame mit
@@ -458,6 +521,19 @@ mod tests {
     use serde_json::json;
 
     const BED: [f64; 2] = [300.0, 200.0];
+
+    #[test]
+    fn going_to_a_bed_shows_its_design_and_the_piece_is_named() {
+        let sq = |x: f64, y: f64, w: f64, part: &str| json!({ "id": "s", "type": "polyline", "closed": true, "x": x, "y": y, "w": w, "h": w, "inlay": { "id": "i", "part": part },
+            "points": [{ "x": x, "y": y }, { "x": x + w, "y": y }, { "x": x + w, "y": y + w }, { "x": x, "y": y + w }] });
+        // an empty bed as a whole, a large design with 8 % around it, a small one with at least 60 mm to be seen
+        assert_eq!(zoom_box(&[], BED), [0.0, 0.0, 600.0, 400.0]);
+        assert_eq!(zoom_box(&[sq(100.0, 0.0, 200.0, "f")], BED), [84.0, -16.0, 316.0, 216.0]);
+        assert_eq!(zoom_box(&[sq(100.0, 100.0, 20.0, "f")], BED), [50.0, 50.0, 170.0, 170.0]);
+        assert_eq!(inlay_sign(&[sq(0.0, 0.0, 9.0, "f"), sq(0.0, 0.0, 20.0, "c")]), Some("inlay.signF"));
+        assert_eq!(inlay_sign(&[sq(0.0, 0.0, 9.0, "b"), sq(0.0, 0.0, 9.0, "m")]), Some("inlay.signM"));
+        assert_eq!(inlay_sign(&[json!({ "id": "x" })]), None);
+    }
 
     #[test]
     fn grid_three_per_row_active_at_origin() {

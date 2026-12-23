@@ -345,9 +345,29 @@ pub fn step_move(p: &Program, now: f64, dir: i32, started: bool) -> f64 {
     }
 }
 
-/// Gehen die Bahnen über das Bett hinaus? (wie update_info in simw.rs; b = minX, minY, minZ, maxX, maxY, maxZ)
-pub fn out_of_bed(b: &[f64; 6], bed: [f64; 2]) -> bool {
-    b[0] < -0.01 || b[1] < -0.01 || b[3] > bed[0] + 0.01 || b[4] > bed[1] + 0.01
+/// Do the paths fit on the bed?
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BedFit {
+    Fits,
+    /// small enough for the bed, but it starts a little before the zero point: so far to the left and to the front (mm)
+    Before([f64; 2]),
+    Out,
+}
+/// so far before the zero point it is only a note: half a wide bit along an outline at the edge of the material
+const BEFORE: f64 = 25.0;
+/// b = minX, minY, minZ, maxX, maxY, maxZ. Whether the job leaves the machine from where it stands is checked at the start (run.rs)
+pub fn bed_fit(b: &[f64; 6], bed: [f64; 2]) -> BedFit {
+    if b[3] > bed[0] + 0.01 || b[4] > bed[1] + 0.01 || b[3] - b[0] > bed[0] + 0.01 || b[4] - b[1] > bed[1] + 0.01 || b[0] < -BEFORE || b[1] < -BEFORE {
+        BedFit::Out
+    } else if b[0] < -0.01 || b[1] < -0.01 {
+        BedFit::Before([(-b[0]).max(0.0), (-b[1]).max(0.0)])
+    } else {
+        BedFit::Fits
+    }
+}
+/// The notes for `BedFit::Before`: text key and distance in mm
+pub fn before_zero(d: [f64; 2]) -> impl Iterator<Item = (&'static str, String)> {
+    [("sim.pastLeft", d[0]), ("sim.pastFront", d[1])].into_iter().filter(|v| v.1 > 0.01).map(|(k, v)| (k, crate::jsmath::to_fixed(v, 2)))
 }
 
 /// Zeit wie fmt_time in simw.rs: „m:ss“, ab einer Stunde „h:mm:ss“
@@ -1618,8 +1638,13 @@ impl App {
             ui.add(egui::Label::new(RichText::new(tx.t("sim.estNote")).font(theme::font(8.8, W::Regular)).color(DIM)).wrap());
             // Drehen: X ist der Radius und Z läuft ins Minus – das Bett sagt dazu nichts
             // Laser-Kopf neben der Spindel: im Bett bleiben muss die Maschine, nicht der Laserpunkt
-            if !lathe && rot.is_none() && out_of_bed(&crate::laserstep::spindle_bounds(&b, text), bed) {
-                ui.add(egui::Label::new(RichText::new(format!("⚠ {}", tx.t("sim.outOfBed"))).font(theme::font(9.6, W::Semi)).color(WARNING)).wrap());
+            if !lathe && rot.is_none() {
+                let mut say = |t: String, c| ui.add(egui::Label::new(RichText::new(t).font(theme::font(9.6, W::Semi)).color(c)).wrap());
+                match bed_fit(&crate::laserstep::spindle_bounds(&b, text), bed) {
+                    BedFit::Fits => {}
+                    BedFit::Before(d) => before_zero(d).for_each(|(k, v)| drop(say(tx.tv(k, &[("d", v)]), TEXT))),
+                    BedFit::Out => drop(say(format!("⚠ {}", tx.t("sim.outOfBed")), WARNING)),
+                }
             }
         });
     }
@@ -1646,6 +1671,7 @@ pub(crate) struct CarveIn {
     tpls: Vec<String>,
     skin_texts: [Vec<String>; 2],
     plate: [f64; 5],
+    plate_exact: bool,
     two_sided: Option<f64>,
     layer_thick: Option<f64>,
     cut_thick: Option<f64>,
@@ -1657,7 +1683,7 @@ impl CarveIn {
     /// flache Platte ohne Einstellungen (Tests)
     #[cfg(test)]
     pub(crate) fn flat(mode: &str, tools: Vec<Value>, plate: [f64; 5]) -> CarveIn {
-        CarveIn { mode: mode.into(), tool_active: (!tools.is_empty()).then_some(0), tools, nut: Default::default(), tpls: vec![], skin_texts: Default::default(), plate, two_sided: None,
+        CarveIn { mode: mode.into(), tool_active: (!tools.is_empty()).then_some(0), tools, nut: Default::default(), tpls: vec![], skin_texts: Default::default(), plate, plate_exact: false, two_sided: None,
             layer_thick: None, cut_thick: None, cut_kerf: None, s_max: Some(1000.0), look: simmatview::look(None, false) }
     }
     /// Zwiebelhaut: Materialdicke laut Programm
@@ -1685,6 +1711,7 @@ impl CarveIn {
             nut: self.nut.clone(),
             tpls: &self.tpls,
             plate: self.plate,
+            plate_exact: self.plate_exact,
             two_sided: self.two_sided,
             skin_stock: self.skin_stock(text),
             layer_thick: self.layer_thick,
@@ -1712,6 +1739,10 @@ impl App {
             }
             _ => [0.0, 0.0, self.project.bed[0], self.project.bed[1], 0.0],
         };
+        // piece of an inlay: its board comes from the project. A stored plate belongs to the number of the bed and may be from
+        // another project or be missing on this computer
+        let own = if mode == "mill" { crate::inlaycalc::board_of(&self.project, bed) } else { None };
+        let (plate, plate_exact) = own.unwrap_or((plate, false));
         let two = if mode == "mill" {
             self.project.bed_entry(bed).and_then(|b| b.get("twoSided")).and_then(crate::twosided::clean_setup).filter(|s| s.on).map(|s| s.thickness)
         } else {
@@ -1725,6 +1756,7 @@ impl App {
             tpls: ["gc.tool", "gc.toolChange"].iter().flat_map(|k| all_builtin(k)).map(|s| crate::jobtext::ascii(&s).to_lowercase()).collect(),
             skin_texts: [all_texts(&self.tx, "gc.skin"), all_texts(&self.tx, "gc.skinCut")],
             plate,
+            plate_exact,
             two_sided: two,
             layer_thick: num(layer.and_then(|l| l.get("thickness"))),
             cut_thick: num(cut.and_then(|c| c.get("thickness"))),
@@ -2002,11 +2034,17 @@ mod tests {
     #[test]
     fn bounds_check_and_time_text() {
         let bed = [300.0, 200.0];
-        assert!(!out_of_bed(&[0.0, 0.0, -3.0, 300.0, 200.0, 5.0], bed));
-        assert!(out_of_bed(&[-0.5, 0.0, 0.0, 10.0, 10.0, 0.0], bed));
-        assert!(out_of_bed(&[0.0, 0.0, 0.0, 10.0, 200.02, 0.0], bed));
-        assert!(!out_of_bed(&prog(SQUARE).bounds, bed));
-        assert!(out_of_bed(&prog("G0 X400 Y10\n").bounds, bed));
+        let fit = |b: &[f64; 6]| bed_fit(b, bed);
+        assert_eq!(fit(&[0.0, 0.0, -3.0, 300.0, 200.0, 5.0]), BedFit::Fits);
+        // half a bit before the zero point: it fits, that is no warning
+        assert_eq!(fit(&[2.0, -0.186, 0.0, 267.0, 177.0, 0.0]), BedFit::Before([0.0, 0.186]));
+        assert_eq!(before_zero([0.0, 0.186]).collect::<Vec<_>>(), vec![("sim.pastFront", "0.19".to_string())]);
+        // far before the zero point, or larger than the bed: it is one
+        assert_eq!(fit(&[-60.0, 0.0, 0.0, 10.0, 10.0, 0.0]), BedFit::Out);
+        assert_eq!(fit(&[-3.0, 0.0, 0.0, 299.0, 10.0, 0.0]), BedFit::Out);
+        assert_eq!(fit(&[0.0, 0.0, 0.0, 10.0, 200.02, 0.0]), BedFit::Out);
+        assert_eq!(fit(&prog(SQUARE).bounds), BedFit::Fits);
+        assert_eq!(fit(&prog("G0 X400 Y10\n").bounds), BedFit::Out);
         assert_eq!((fmt_time(0.0), fmt_time(59.5), fmt_time(61.0), fmt_time(3725.0), fmt_time(f64::NAN)), ("0:00".into(), "1:00".into(), "1:01".into(), "1:02:05".into(), "0:00".into()));
     }
 
@@ -2077,6 +2115,7 @@ mod tests {
             carve: CarveIn::flat("laser", vec![], [0.0, 0.0, p.bed[0], p.bed[1], 3.0]),
             rot: None,
             bed: p.bed,
+            lost: false,
             own: true,
             deep: String::new(),
             knife: String::new(),
@@ -2096,7 +2135,7 @@ mod tests {
             "nav.sim", "sim.noProgram", "sim.preparing", "sim.emptyHint", "sim.viewTop", "sim.viewTopTip", "sim.view3d", "sim.view3dTip", "sim.viewFront", "sim.viewFrontTip",
             "sim.fitTip", "sim.showRapids", "sim.legendCut", "sim.legendRapid", "sim.legendTravel", "sim.toStartTip", "sim.playTip", "sim.toEndTip", "sim.speedTip",
             "sim.prevTip", "sim.nextTip", "sim.prevToolTip", "sim.nextToolTip", "sim.toolNow", "sim.toolOf", "sim.oneTool", "sim.info", "sim.estTime", "sim.timeBasis", "sim.timeBasis.default", "sim.cutLength", "sim.rapidLength", "sim.moves", "sim.estNote",
-            "sim.outOfBed", "sim.noteTitle", "sim.warnLine", "sim.noteLog", "sim.code", "sim.lineOf", "sim.lines", "sim.sourceDesign", "stream.dlgTitle", "nat.opened",
+            "sim.outOfBed", "sim.pastLeft", "sim.pastFront", "sim.noteTitle", "sim.warnLine", "sim.noteLog", "sim.code", "sim.lineOf", "sim.lines", "sim.sourceDesign", "stream.dlgTitle", "nat.opened",
             "nat.errOpen", "nat.simOpenTip", "nat.simTooBig", "imp.error",
         ];
         let notes = ["sim.note.code", "sim.note.move", "sim.note.wcs", "sim.note.expr", "sim.note.sub", "sim.note.time", "sim.note.axis"];

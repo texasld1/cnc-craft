@@ -353,6 +353,8 @@ pub struct View {
     /// „Alles zeigen“: diese Fläche (Welt-Pixel x0, y0, x1, y1) statt nur des Bettes, oben `fit_top` Punkte mehr Platz
     pub(crate) fit_box: Option<[f32; 4]>,
     pub(crate) fit_top: f32,
+    /// `fit` means the design on the active bed, not all beds
+    fit_design: bool,
     /// Lineal am Rand (guides.rs): die Zahlen am Bett fallen weg
     pub(crate) rulers: bool,
 }
@@ -459,7 +461,7 @@ impl View {
     }
 
     pub fn new() -> Self {
-        View { scale: 1.0, off: Vec2::ZERO, fit: true, lines: Arc::new(Vec::new()), version: 0, bed: [600.0, 600.0], cursor_mm: None, rect: Rect::NOTHING, images: Vec::new(), zones: Vec::new(), camera: None, mat_tiles: Vec::new(), mat_fills: Vec::new(), d3: None, others: Arc::new(Vec::new()), others_version: 0, fills: Arc::default(), fills_version: 0, grid: Default::default(), fit_box: None, fit_top: 0.0, rulers: false }
+        View { scale: 1.0, off: Vec2::ZERO, fit: true, lines: Arc::new(Vec::new()), version: 0, bed: [600.0, 600.0], cursor_mm: None, rect: Rect::NOTHING, images: Vec::new(), zones: Vec::new(), camera: None, mat_tiles: Vec::new(), mat_fills: Vec::new(), d3: None, others: Arc::new(Vec::new()), others_version: 0, fills: Arc::default(), fills_version: 0, grid: Default::default(), fit_box: None, fit_top: 0.0, fit_design: false, rulers: false }
     }
 
     pub fn version(&self) -> u64 {
@@ -556,6 +558,14 @@ impl View {
         }
         let w = (p - r.min - self.off) / self.scale;
         [w.x as f64, (self.bed[1] - w.y) as f64]
+    }
+
+    /// at the next frame: the design on the active bed as large as it fits (its bed when it is empty)
+    pub(crate) fn zoom_bed(&mut self) {
+        (self.fit, self.fit_design) = (true, true);
+    }
+    pub(crate) fn take_zoom_bed(&mut self) -> bool {
+        std::mem::take(&mut self.fit_design)
     }
 
     /// ganzes Bett zeigen; Platz lassen für die Lineal-Zahlen (links, unten) und die Statuszeile (unten)

@@ -94,8 +94,14 @@ fn fill(loops: &[Vec<[f64; 2]>], w: usize, h: usize, map: impl Fn(f64, f64) -> [
     ColorImage::new([w, h], px)
 }
 
-/// Step 1 and 2: board with sizes, artwork, box of the artwork, origin. Answer: points on the screen per mm
-pub fn top_view(ui: &egui::Ui, r: Rect, art: &Art, set: &Set, view: View, pics: &mut Pics, tx: &Texts) -> f32 {
+/// Line along which a piece is cut out
+fn cut_line(p: &Painter, l: &[[f64; 2]], at: impl Fn(&[f64; 2]) -> Pos2) {
+    p.add(Shape::closed_line(l.iter().map(at).collect(), Stroke::new(1.6, FLY_TEAL)));
+}
+/// Step 1 and 2: board with sizes, artwork, box of the artwork, origin. `cut` = outline along which this piece is cut out, `over` = so
+/// far the end mill goes past the edge of the plug board. Answer: points on the screen per mm
+#[allow(clippy::too_many_arguments)]
+pub fn top_view(ui: &egui::Ui, r: Rect, art: &Art, set: &Set, view: View, cut: Option<&[[f64; 2]]>, over: f64, pics: &mut Pics, tx: &Texts) -> f32 {
     let p = ui.painter().with_clip_rect(r);
     p.rect_filled(r, 6, CANVAS_BG);
     p.rect_stroke(r, 6, Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
@@ -139,6 +145,14 @@ pub fn top_view(ui: &egui::Ui, r: Rect, art: &Art, set: &Set, view: View, pics: 
     if male && l.rim {
         let c = Rect::from_two_pos(xy(l.area[0], l.area[1]), xy(l.area[2], l.area[3]));
         p.rect_stroke(c, 0, Stroke::new(1.0, TEXT), StrokeKind::Middle);
+    } else if male {
+        // cleared past the edges: the bit goes this far
+        let c = b.expand((over as f32 * k).clamp(3.0, 20.0));
+        p.extend(Shape::dashed_line(&[c.left_top(), c.right_top(), c.right_bottom(), c.left_bottom(), c.left_top()], Stroke::new(1.0, MUTED), 3.0, 4.0));
+    }
+    if let Some(l) = cut.filter(|_| view != View::Joined) {
+        let o = if male { [0.0, 0.0] } else { [set.fx, set.fy] };
+        cut_line(&p, l, |q| xy(q[0] - o[0], q[1] - o[1]));
     }
     // box and size of the artwork
     let a = Rect::from_two_pos(xy(at[0], at[1]), xy(at[0] + art.size[0], at[1] + art.size[1])).expand(4.0);
@@ -260,27 +274,45 @@ pub fn section(ui: &egui::Ui, r: Rect, set: &Set, angle: f64, exploded: bool, tx
     dim(1.0, y0, floor, format!("{} {}", name("inlay.depth"), num(set.depth)));
 }
 
-/// Step 3: a milled piece from above, with the line of the cross-section
-pub fn milled(ui: &egui::Ui, r: Rect, f: &Fit, show: Show, paths: bool, cut_y: f64, pics: &mut Pics) {
+/// Step 3: a milled piece from above, with the line of the cross-section. Click or drag moves the line: answer = its new place
+pub fn milled(ui: &egui::Ui, resp: &egui::Response, f: &Fit, show: Show, paths: bool, cut_y: f64, pics: &mut Pics) -> Option<f64> {
+    let r = resp.rect;
     let p = ui.painter().with_clip_rect(r);
     p.rect_filled(r, 6, BG_INPUT);
     // the piece around the artwork, not the whole board: small work on a large bed stays visible
     let pad = f.set.margins().iter().fold(6.0f64, |a, b| a.max(*b)).min(f.art_size[0].max(f.art_size[1]).max(10.0) * 0.3);
-    let b = match show {
+    let mut b = match show {
         Show::Male => [0.0, 0.0, f.set.mw, f.set.mh],
         _ => [f.art_min[0] - pad, f.art_min[1] - pad, f.art_min[0] + f.art_size[0] + pad, f.art_min[1] + f.art_size[1] + pad],
     };
+    let cut = match show {
+        Show::Female => f.cuts[0].as_deref(),
+        Show::Male => f.cuts[1].as_deref(),
+        Show::Joined => None,
+    };
+    for q in cut.unwrap_or_default() {
+        b = [b[0].min(q[0] - 2.0), b[1].min(q[1] - 2.0), b[2].max(q[0] + 2.0), b[3].max(q[1] + 2.0)];
+    }
     let (bw, bh) = ((b[2] - b[0]) as f32, (b[3] - b[1]) as f32);
     let k = ((r.width() - 8.0) / bw).min((r.height() - 8.0) / bh);
     let q = Rect::from_center_size(r.center(), vec2(bw * k, bh * k));
     let px = (q.width() * ui.ctx().pixels_per_point()).clamp(16.0, 1600.0) as u32;
     let t = pics.milled.entry((show as u8, paths, px)).or_insert_with(|| ui.ctx().load_texture("inlay-milled", sim::picture(f, show, b, px as usize, paths), TextureOptions::LINEAR));
     p.image(t.id(), q, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    let y = if show == Show::Male { cut_y - f.art_min[1] + f.at.art[1] } else { cut_y };
+    if let Some(l) = cut {
+        cut_line(&p, l, |v| pos2(q.min.x + (v[0] - b[0]) as f32 * k, q.max.y - (v[1] - b[1]) as f32 * k));
+    }
+    let shift = if show == Show::Male { f.at.art[1] - f.art_min[1] } else { 0.0 };
+    let y = cut_y + shift;
     if y.is_finite() {
         let y = q.max.y - ((y - b[1]) as f32) * k;
-        p.extend(Shape::dashed_line(&[pos2(q.min.x, y), pos2(q.max.x, y)], Stroke::new(1.0, ACCENT), 5.0, 4.0));
+        p.extend(Shape::dashed_line(&[pos2(q.min.x, y), pos2(q.max.x, y)], Stroke::new(if resp.hovered() { 2.0 } else { 1.0 }, ACCENT), 5.0, 4.0));
     }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let at = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged())?;
+    Some(f64::from((q.max.y - at.y) / k) + b[1] - shift)
 }
 
 /// Step 3: the cross-section as milled; heights are drawn larger than widths when the artwork is wide

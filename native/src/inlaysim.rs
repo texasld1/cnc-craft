@@ -55,6 +55,8 @@ pub struct Fit {
     pub cleared: [Option<f64>; 2],
     /// id of a smaller end mill from the library that would clear noticeably more, and how much then
     pub better: Option<(String, [Option<f64>; 2])>,
+    /// outlines along which the pieces are cut out (mm on their beds)
+    pub cuts: [Option<Vec<[f64; 2]>>; 2],
     /// what the grid of the simulation cannot tell apart (mm)
     pub blur: f64,
 }
@@ -143,12 +145,22 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     if read.shapes.is_empty() {
         return Err(tx.t("inlay.selectFirst"));
     }
-    let mut male = calc::make_male(&read, set, tools, "preview", &refs, &[], &mut seed);
-    // the cut-out is only counted, not drawn: the picture shows the piece that is glued in
-    let mut extra = None;
-    if let Some(i) = male.iter().position(|s| calc::tag_of(s).is_some_and(|t| t.1 == "c")) {
-        extra = Some(male.remove(i));
+    let bed = p.beds.get(female).cloned().unwrap_or_default();
+    let cut = calc::female_outline(set, &bed, art_now.min, &read);
+    let mut set = set.clone();
+    set.follow_outline(&read, cut.as_deref());
+    let set = &set;
+    let is_cut = |s: &Value| calc::tag_of(s).is_some_and(|t| t.1 == "c");
+    let mut female_cut: Vec<Value> = bed.into_iter().filter(|s| crate::libdata::id_of(s) == set.f_cut && !set.f_cut.is_empty()).collect();
+    for s in &mut female_cut {
+        crate::shapes::translate_shape(s, (read.min[0] - art_now.min[0]) * crate::project::MM_TO_PX, (read.min[1] - art_now.min[1]) * crate::project::MM_TO_PX);
     }
+    calc::female_cut(&mut female_cut, set, &read, "preview", &mut seed);
+    female_cut.retain(is_cut);
+    let mut male = calc::make_male(&read, set, tools, "preview", &refs, cut.as_deref(), &[], &mut seed);
+    // cutting out is only counted, not milled: the pictures show the pieces that are glued together
+    let male_cut: Vec<Value> = male.iter().filter(|s| is_cut(s)).cloned().collect();
+    male.retain(|s| !is_cut(s));
     // only the inlay on two beds of its own
     p.set_active(female);
     while p.beds.len() < female + 2 {
@@ -158,25 +170,32 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     p.beds[female] = art.clone();
     let (fb, mb) = ([set.fx, set.fy, set.fw, set.fh, set.ft], [0.0, 0.0, set.mw, set.mh, set.mt]);
     with_board(&mut st, female, fb);
-    let f = mill(&p, &st, tx, fb)?;
-    with_board(&mut st, female, mb);
-    p.beds[female] = male.clone();
-    let mut m = mill(&p, &st, tx, mb)?;
-    if let Some(c) = extra {
-        p.beds[female].push(c);
-        if let Ok(made) = (Job { project: &p, settings: &st, tx, grbl: None }).make() {
+    let whole = |p: &mut Project, st: &Settings, piece: &mut Piece, cut: &[Value]| {
+        if cut.is_empty() {
+            return;
+        }
+        p.beds[female].extend(cut.iter().cloned());
+        if let Ok(made) = (Job { project: p, settings: st, tx, grbl: None }).make() {
             for w in made.warnings {
-                if !m.warnings.contains(&w) {
-                    m.warnings.push(w);
+                if !piece.warnings.contains(&w) {
+                    piece.warnings.push(w);
                 }
             }
             if let Some(g) = made.gcode {
-                m.time = crate::gcodesim::parse(&g, &crate::simtab::options()).total_time;
+                piece.time = crate::gcodesim::parse(&g, &crate::simtab::options()).total_time;
             }
         }
-    }
+    };
+    let mut f = mill(&p, &st, tx, fb)?;
+    whole(&mut p, &st, &mut f, &female_cut);
+    with_board(&mut st, female, mb);
+    p.beds[female] = male.clone();
+    let mut m = mill(&p, &st, tx, mb)?;
+    whole(&mut p, &st, &mut m, &male_cut);
+    let at = calc::layout(set, read.size);
+    let cuts = [cut.clone().filter(|_| !female_cut.is_empty()), (!male_cut.is_empty()).then(|| calc::male_outline(set, &read, &at, cut.as_deref()))];
     let mut fit = Fit {
-        set: set.clone(), art_min: read.min, art_size: read.size, at: calc::layout(set, read.size), female: f, male: m, overlap: 0.0, worst: read.min,
+        set: set.clone(), art_min: read.min, art_size: read.size, at, cuts, female: f, male: m, overlap: 0.0, worst: read.min,
         blur: 0.05, cleared: [None; 2], better: None,
     };
     measure(&mut fit);
@@ -484,6 +503,11 @@ mod tests {
             (Set { cutout: false, ..s.clone() }, "inlay.e.rim"),
         ] {
             assert!(has(&bad, key), "{key}");
+            // a click on it leads to the place where it can be put right
+            let (f, m) = (calc::check_female(&bad, &a, &t, bed), calc::check_male(&bad, &a, &t, bed));
+            for (n, male) in f.iter().map(|n| (n, false)).chain(m.iter().map(|n| (n, true))) {
+                assert!(calc::place_of(n, &bad, male).is_some(), "{}", n.key);
+            }
         }
         // two shapes across each other, one on top of its twin, an open line, a hair-thin strip
         let mut q = 9u64;
@@ -752,6 +776,149 @@ mod tests {
         calc::build(&mut ed, &mut p, &s, &(0..4).collect(), None, &t).unwrap();
         ed.undo(&mut p);
         assert!(p.beds[1].is_empty() && p.beds[0] == plain[0]);
+    }
+
+    /// The board of the plug is as big as the cleared area: no posts at the corners, no ridge along the edges
+    #[test]
+    fn no_wood_stays_at_the_edges_and_corners_of_the_plug() {
+        let s = Set { mw: 120.0, mh: 100.0, area: "all".into(), ..set() };
+        let need = s.suggested(Art::read(&artwork().iter().collect::<Vec<_>>()).size);
+        let all = [
+            s.clone(),
+            Set { clear_tool2: "em3".into(), ..s.clone() },
+            Set { clear_tool: "em3".into(), ..s.clone() },
+            // the board has exactly the size of the area, and one corner of the area lies in the corner of a larger board
+            Set { area: "min".into(), mw: need[0], mh: need[1], ..s.clone() },
+            Set { area: "min".into(), mw: need[0] + 30.0, mh: need[1] + 30.0, place: "bl".into(), ..s },
+        ];
+        std::thread::scope(|sc| {
+            for s in &all {
+                sc.spawn(move || {
+                    let f = fit(s);
+                    assert!(f.fits());
+                    let (a, z) = (f.at.area, -(s.total() - 0.05));
+                    let mut n = 0;
+                    // all around, from 1 mm beyond the edge of the board to 4 mm inside; `past` only where the area ends at the edge
+                    let past = |gap: f64| if gap <= 0.5 { -1.0 } else { 0.1 };
+                    let (x0, y0, x1, y1) = (a[0] + past(a[0]), a[1] + past(a[1]), a[2] - past(s.mw - a[2]), a[3] - past(s.mh - a[3]));
+                    for i in 0..=400 {
+                        for d in [0.0, 0.5, 1.0, 2.0, 5.0] {
+                            let t = i as f64 / 400.0;
+                            let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+                            for p in [[x, y0 + d], [x, y1 - d], [x0 + d, y], [x1 - d, y]] {
+                                let h = f.male.field.at(p[0], p[1]).unwrap_or(0.0);
+                                assert!(h < z, "{h} at {p:?} with {s:?}");
+                                n += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(n, 401 * 20);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn both_pieces_are_cut_out_last_and_right_through() {
+        let t = tools();
+        let mut seed = 9u64;
+        let mut shapes = artwork();
+        // a lid with one corner cut off, so that a wrong mirror is noticed
+        let lid = [[10.0, 20.0], [130.0, 20.0], [130.0, 95.0], [115.0, 110.0], [10.0, 110.0]];
+        shapes.push(poly(&mut seed, &lid));
+        let own = json!({ "millingMode": "outside", "millingDepth": -2.0, "toolId": "em3", "tabMode": "auto" });
+        for (k, v) in own.as_object().unwrap() {
+            shapes[4][k] = v.clone();
+        }
+        let id = shapes[4]["id"].as_str().unwrap().to_string();
+        let mut p = project(shapes);
+        let mut ed = Editor::new(3);
+        let ids: Vec<String> = p.beds[0][..4].iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+        let art = Art::read(&p.beds[0][..4].iter().collect::<Vec<_>>());
+        assert_eq!(calc::around(&p.beds[0], &art, &ids), [(id.clone(), [120.0, 90.0], true)]);
+        let s = Set { f_cut: id.clone(), m_cut: "same".into(), cut_tool: "em".into(), mw: 160.0, mh: 120.0, ft: 8.0, mt: 12.0, ..set() };
+        let programs = |p: &Project| -> Vec<(Vec<String>, f64, bool)> {
+            (0..2)
+                .map(|b| {
+                    let mut p = p.clone();
+                    p.set_active(b);
+                    let (st, tx) = (settings(), Texts::new("en"));
+                    let m = Job { project: &p, settings: &st, tx: &tx, grbl: None }.make().ok().unwrap();
+                    let g = m.gcode.unwrap();
+                    let z = g.lines().filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix('Z')?.parse::<f64>().ok())).fold(0.0, f64::min);
+                    // the deepest cut comes after everything the V-bit does
+                    let last = g.lines().enumerate().filter(|l| l.1.contains("Bit v60")).last().unwrap().0 < g.lines().position(|l| l.contains(&format!("Z{z}")) || l.contains(&format!("Z{z:.3}"))).unwrap();
+                    (m.section_tools.iter().map(|t| t.as_ref().unwrap().1.clone()).collect(), z, last)
+                })
+                .collect()
+        };
+        calc::build(&mut ed, &mut p, &s, &(0..4).collect(), None, &t).unwrap();
+        assert_eq!(calc::links(&p, &t)[0].state, calc::State::Ok);
+        let g = programs(&p);
+        assert_eq!(g[0].0.last().map(String::as_str), Some("Bit em"));
+        assert_eq!(g[1].0.last().map(String::as_str), Some("Bit em"));
+        // 0.01 inch into the spoilboard
+        assert!((g[0].1 + 8.254).abs() < 0.002 && (g[1].1 + 12.254).abs() < 0.002 && g[0].2 && g[1].2, "{g:?}");
+        // the plug has the mirrored outline: the cut corner is on the other side, at the same place of the artwork
+        let bounds = |s: &Value| crate::shapes::shape_bounds(s).unwrap();
+        let part = |p: &Project, k: &str| p.beds[1].iter().find(|x| x["inlay"]["part"] == k).unwrap().clone();
+        let (c, m) = (part(&p, "c"), part(&p, "m"));
+        let (star, piece) = (bounds(&p.beds[0][0]), bounds(&p.beds[0][4]));
+        assert!(((bounds(&c).max_x - bounds(&m).max_x) - (star.min_x - piece.min_x)).abs() < 1e-3);
+        assert!(((bounds(&m).min_y - bounds(&c).min_y) - (star.min_y - piece.min_y)).abs() < 1e-3);
+        let top_left = c["points"].as_array().unwrap().iter().all(|q| q["x"].as_f64().unwrap() > bounds(&c).min_x + 1.0 || q["y"].as_f64().unwrap() < bounds(&c).max_y - 1.0);
+        assert!(top_left);
+        // skin and tabs
+        let l = calc::links(&p, &t).remove(0);
+        let src = calc::numbers(&p, 0, &l.id, "f");
+        let remake = |ed: &mut Editor, p: &mut Project, s: &Set| {
+            let l = calc::links(p, &t).remove(0);
+            calc::build(ed, p, s, &src, Some(&l), &t).unwrap();
+        };
+        remake(&mut ed, &mut p, &Set { hold: "skin".into(), ..s.clone() });
+        let g = programs(&p);
+        assert!((g[0].1 + 8.0 - 0.508).abs() < 0.002 && (g[1].1 + 12.0 - 0.508).abs() < 0.002, "{g:?}");
+        remake(&mut ed, &mut p, &Set { hold: "tabs".into(), ..s.clone() });
+        assert!(p.beds[0][4]["tabMode"] == "auto" && part(&p, "c")["tabN"] == 4 && p.beds[0][4].get("skinH").is_none());
+        // a rectangle instead: the lid is again what it was, and a rectangle goes away without a trace
+        remake(&mut ed, &mut p, &Set { f_cut: "rect".into(), f_rect: [110.0, 80.0, 6.0], m_cut: "".into(), ..s.clone() });
+        assert!(own.as_object().unwrap().iter().all(|(k, v)| p.beds[0][4][k] == *v) && p.beds[0][4].get("inlay").is_none());
+        let r = bounds(&p.beds[0][5]);
+        assert!(p.beds[0].len() == 6 && (r.max_x - r.min_x - 220.0).abs() < 1e-3 && (r.max_y - r.min_y - 160.0).abs() < 1e-3);
+        assert!((programs(&p)[0].1 + 8.254).abs() < 0.002);
+        remake(&mut ed, &mut p, &Set { f_cut: "".into(), cutout: false, ..s.clone() });
+        assert_eq!((p.beds[0].len(), p.beds[1].iter().any(|x| x["inlay"]["part"] == "c")), (5, false));
+        // the time of the review counts the cut
+        let go = |s: &Set| run(&p, &settings(), &Texts::new("en"), s, 0, &(0..4).collect(), &t).unwrap();
+        let (with, without) = (go(&s), go(&Set { f_cut: "".into(), m_cut: "".into(), cutout: false, ..s.clone() }));
+        assert!(with.fits() && with.female.time > without.female.time + 5.0 && with.male.time > without.male.time);
+        assert!(with.cuts.iter().all(Option::is_some) && without.cuts.iter().all(Option::is_none));
+        // board and lid
+        let on = |s: &Set| calc::check_outline(s, with.cuts[0].as_deref().unwrap()).map(|n| n.key);
+        assert_eq!(on(&s), None);
+        assert_eq!(on(&Set { fw: 118.0, ..s.clone() }), Some("inlay.e.outBig"));
+        assert_eq!(on(&Set { fx: 40.0, ..s }), Some("inlay.e.outOff"));
+    }
+
+    /// Inlays of the version before: no word about the cut-out in the project. Making them again keeps their tabs
+    #[test]
+    fn an_older_inlay_keeps_its_tabs() {
+        let t = tools();
+        let mut p = project(artwork());
+        let mut ed = Editor::new(3);
+        calc::build(&mut ed, &mut p, &Set { hold: "tabs".into(), ..set() }, &(0..4).collect(), None, &t).unwrap();
+        for k in ["fCut", "fRect", "mCut", "cutTool", "hold", "over", "skin"] {
+            p.beds[1][0]["inlay"]["set"].as_object_mut().unwrap().shift_remove(k);
+        }
+        let l = calc::links(&p, &t).remove(0);
+        assert_eq!((l.set.hold.as_str(), l.set.f_cut.as_str()), ("tabs", ""));
+        assert_eq!(calc::board_of(&p, 1).unwrap(), ([0.0, 0.0, 120.0, 100.0, set().mt], true));
+        assert_eq!(calc::board_of(&p, 0).unwrap().0, [set().fx, set().fy, 150.0, 120.0, set().ft]);
+        assert_eq!(calc::board_of(&project(artwork()), 0), None);
+        let src = calc::numbers(&p, 0, &l.id, "f");
+        let again = calc::taken_over(&p, &l);
+        calc::build(&mut ed, &mut p, &again, &src, Some(&l), &t).unwrap();
+        assert!(p.beds[1].iter().any(|x| x["inlay"]["part"] == "c" && x["tabMode"] == "auto"));
     }
 
     #[test]

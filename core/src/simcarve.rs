@@ -294,6 +294,9 @@ pub struct PlateStock {
     pub y: Option<f64>,
     pub w: f64,
     pub h: f64,
+    /// this board and nothing else is there: paths beside it cut air (inlay plug, cleared beyond the edge of its board)
+    #[serde(default)]
+    pub exact: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -450,7 +453,9 @@ fn grid_for(n: usize, o: &Opts, tools: &[Option<ToolGeom>], rot: Option<&RotaryS
         if s.w > 0.0 && s.h > 0.0 {
             let (sx, sy) = (s.x.unwrap_or(0.0), s.y.unwrap_or(0.0));
             let (sx1, sy1) = (sx + s.w, sy + s.h);
-            if s.w * s.h <= 4.0 * (a.2 - a.0) * (a.3 - a.1) {
+            if s.exact {
+                a = (sx, sy, sx1, sy1);
+            } else if s.w * s.h <= 4.0 * (a.2 - a.0) * (a.3 - a.1) {
                 a = (mn(sx, x0), mn(sy, y0), mx(sx1, x1), mx(sy1, y1));
             } else {
                 let c = (mx(a.0, mn(sx, x0)), mx(a.1, mn(sy, y0)), mn(a.2, mx(sx1, x1)), mn(a.3, mx(sy1, y1)));

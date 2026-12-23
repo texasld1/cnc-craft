@@ -157,6 +157,7 @@ impl App {
             carve,
             rot: crate::simmatview::rot_plan(&crate::rpjob::rotary_load(&st), &mode, true),
             bed: self.project.bed,
+            lost: self.link.connected() && self.link.is_grbl() && !crate::placeswin::homed(&self.link.settings, self.link.home_state()),
             own,
             knife: crate::run::knife_text(&self.tx),
             deep: self.tx.raw("stock.tooDeep").split('{').next().unwrap_or("").to_string(),
@@ -250,7 +251,7 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let (tx, icons) = (&self.tx, &mut self.icons);
-        let (mut open, mut close, mut show) = (true, false, None);
+        let (mut open, mut close, mut show, mut fix) = (true, false, None, false);
         theme::window(tx.t("jc.title")).id(egui::Id::unique("nat-jobcheck")).open(&mut open).collapsible(false).default_width(540.0).show(ctx, |ui| {
             let (s, col) = summary(c.gate(), tx);
             ui.add(egui::Label::new(RichText::new(s).font(theme::font(13.0, W::Semi)).color(col)).wrap());
@@ -268,8 +269,10 @@ impl App {
                 let mut list: Vec<&Item> = c.report.iter().flat_map(|r| &r.items).collect();
                 list.sort_by_key(|i| std::cmp::Reverse(i.state));
                 for i in list {
-                    if let Some(l) = item_row(ui, i, tx) {
-                        show = Some(l);
+                    match item_row(ui, i, tx) {
+                        Some(Hit::Line(l)) => show = Some(l),
+                        Some(Hit::Inlay) => fix = true,
+                        None => {}
                     }
                 }
             });
@@ -277,8 +280,11 @@ impl App {
             close = theme::text_button(ui, icons, Btn::Secondary, Slot::Flow(egui::vec2(110.0, 28.0)), None, &tx.t("dlg.close"), true).clicked();
         });
         let picked = show.map(|l| (l, c.name.clone(), c.text.clone()));
-        if close || !open {
+        if close || !open || fix {
             self.sg.check_open = false;
+        }
+        if fix {
+            self.inlay_fix();
         }
         if let Some((l, name, text)) = picked {
             self.sim_load_text(&name, text);
@@ -288,8 +294,15 @@ impl App {
     }
 }
 
-/// Ein Punkt der Liste, zum Aufklappen; Antwort: angeklickte Zeile
-fn item_row(ui: &mut egui::Ui, i: &Item, tx: &Texts) -> Option<u32> {
+enum Hit {
+    /// Zeile im G-Code
+    Line(u32),
+    /// an inlay that has to be made again
+    Inlay,
+}
+/// Ein Punkt der Liste, zum Aufklappen; Antwort: angeklickte Stelle
+fn item_row(ui: &mut egui::Ui, i: &Item, tx: &Texts) -> Option<Hit> {
+    let inlay = [tx.t("gcw.inlayStale"), tx.t("gcw.inlayEdited")];
     let (col, mark, state) = look(i.state);
     let mut hit = None;
     let id = ui.make_persistent_id(("jobcheck", i.id, i.state));
@@ -303,10 +316,13 @@ fn item_row(ui: &mut egui::Ui, i: &Item, tx: &Texts) -> Option<u32> {
             ui.horizontal_wrapped(|ui| {
                 if let Some(l) = n.line {
                     if ui.link(tx.tv("sim.warnLine", &[("n", (l + 1).to_string())])).on_hover_text(tx.t("jc.lineTip")).clicked() {
-                        hit = Some(l);
+                        hit = Some(Hit::Line(l));
                     }
                 }
                 ui.label(RichText::new(note_text(n, tx)).font(theme::font(10.6, W::Regular)).color(TEXT));
+                if matches!(&n.say, Say::Text(t) if inlay.contains(t)) && ui.link(tx.t("inlay.fixIt")).clicked() {
+                    hit = Some(Hit::Inlay);
+                }
             });
         }
         if i.more > 0 {

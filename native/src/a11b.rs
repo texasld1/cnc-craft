@@ -32,6 +32,7 @@ impl App {
     pub(crate) fn a11b_windows(&mut self, ctx: &egui::Context) {
         self.ops_assign_window(ctx);
         self.inlay_window(ctx);
+        self.new_bits_window(ctx);
         self.gen_edit_window(ctx);
     }
 
