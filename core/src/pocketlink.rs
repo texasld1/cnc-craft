@@ -54,6 +54,8 @@ pub struct Region {
     rings: Vec<Vec<P>>,
     /// die ersten `walls` Ringe sind Wände, die übrigen Inseln
     walls: usize,
+    /// ring of a hollow inside an island → ring of that island
+    hollow: HashMap<usize, usize>,
     bands: Vec<Vec<(usize, usize)>>,
     y0: f64,
     h: f64,
@@ -63,7 +65,23 @@ impl Region {
     pub fn new(z: Zone) -> Region {
         let mut rings: Vec<Vec<P>> = z.wall.into_iter().filter(|r| r.len() >= 3).collect();
         let walls = rings.len();
-        rings.extend(z.isl.into_iter().filter(|r| r.len() >= 3));
+        let mut hollow = HashMap::new();
+        let isl: Vec<Option<usize>> = z
+            .isl
+            .into_iter()
+            .map(|r| {
+                (r.len() >= 3).then(|| {
+                    rings.push(r);
+                    rings.len() - 1
+                })
+            })
+            .collect();
+        for (k, h) in z.hollows.into_iter().filter(|h| h.1.len() >= 3) {
+            if let Some(of) = isl[k] {
+                hollow.insert(rings.len(), of);
+                rings.push(h);
+            }
+        }
         let (mut y0, mut y1, mut n) = (f64::INFINITY, f64::NEG_INFINITY, 0usize);
         for p in rings.iter().flatten() {
             y0 = mn(y0, p[1]);
@@ -72,7 +90,7 @@ impl Region {
         }
         let count = (n / 4).clamp(1, 4000);
         let h = if n > 0 { mx((y1 - y0) / count as f64, 1e-6) } else { 1.0 };
-        let mut r = Region { rings, walls, bands: vec![vec![]; count + 1], y0: if n > 0 { y0 } else { 0.0 }, h };
+        let mut r = Region { rings, walls, hollow, bands: vec![vec![]; count + 1], y0: if n > 0 { y0 } else { 0.0 }, h };
         for ring in 0..r.rings.len() {
             for edge in 0..r.rings[ring].len() {
                 let (a, b) = r.edge(ring, edge);
@@ -91,7 +109,7 @@ impl Region {
         (r[edge], r[(edge + 1) % r.len()])
     }
     /// im Bereich oder auf seiner Grenze: in (oder auf) einer Wand und in keiner Insel (ihr Rand ist erlaubt)
-    fn allows(&self, p: P) -> bool {
+    pub(crate) fn allows(&self, p: P) -> bool {
         // je Ring: innen? auf dem Rand?
         let mut seen: Vec<(usize, bool, bool)> = Vec::new();
         for &(ring, edge) in &self.bands[self.band(p[1])] {
@@ -106,7 +124,7 @@ impl Region {
                 None => seen.push((ring, flips, on)),
             }
         }
-        seen.iter().any(|&(r, inside, on)| r < self.walls && (inside || on)) && !seen.iter().any(|&(r, inside, on)| r >= self.walls && inside && !on)
+        seen.iter().any(|&(r, inside, on)| r < self.walls && (inside || on)) && !seen.iter().any(|&(r, inside, on)| r >= self.walls && inside && !on && !self.hollow.contains_key(&r) && !seen.iter().any(|&(h, i, o)| (i || o) && self.hollow.get(&h) == Some(&r)))
     }
     /// alle Berührungen der Strecke a→b mit der Grenze, nach t sortiert
     fn hits(&self, a: P, b: P) -> Vec<Hit> {
@@ -345,7 +363,7 @@ pub fn plan(paths: Vec<PocketPath>, finish: usize, region: &Region, strategy: &s
 /// Bahnen nach Bereichen sortieren, die für diesen Fräser nicht zusammenhängen (Engstelle, Insel bis an die Wand)
 fn areas(paths: Vec<PocketPath>, wall: Vec<PocketPath>, region: &Region) -> Vec<(Vec<PocketPath>, Vec<PocketPath>)> {
     // eine Wand, und keine Insel berührt sie: alles hängt zusammen
-    if region.walls == 1 && wall.iter().all(|p| p.closed) {
+    if region.walls == 1 && region.hollow.is_empty() && wall.iter().all(|p| p.closed) {
         return vec![(paths, wall)];
     }
     let mut out: Vec<(P, Vec<PocketPath>, Vec<PocketPath>)> = Vec::new();

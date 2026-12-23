@@ -83,6 +83,8 @@ pub struct Input {
     /// Hinweise aus der Rechnung (übersetzt) und die der Spannmutter (stehen auch in `warnings`)
     pub warnings: Vec<String>,
     pub nut: Vec<String>,
+    /// notes (also in `warnings`) that must not be overlooked: an inlay whose two pieces do not belong together any more
+    pub serious: Vec<String>,
     /// Anfang des Hinweises „zu tief“ (stock.tooDeep) in der Sprache des Programms
     pub deep: String,
     /// Kommentar vor einem Schleppmesser im G-Code (run::knife_text): dort ist die Spindel mit Absicht aus
@@ -421,7 +423,9 @@ pub fn run(i: &Input, stop: &AtomicBool, done: &AtomicU32) -> Option<Report> {
     items.push(bed);
     items.push(lint);
     if i.own {
-        items.push(item("job", State::Warn, warnings.into_iter().map(|t| Note { say: Say::Text(t), line: None }).collect()));
+        // the wood would be spoilt for certain: the start asks first
+        let state = if warnings.iter().any(|w| i.serious.contains(w)) { State::Bad } else { State::Warn };
+        items.push(item("job", state, warnings.into_iter().map(|t| Note { say: Say::Text(t), line: None }).collect()));
     }
     Some(Report { items })
 }
@@ -443,6 +447,7 @@ mod tests {
             own: true,
             warnings: vec![],
             nut: vec![],
+            serious: vec!["old plug".into()],
             knife: crate::run::knife_text(&Texts::new("en")),
             deep: Texts::new("en").raw("stock.tooDeep").split('{').next().unwrap().into(),
             cutting: Cutting { material: "softwood".into(), rec: vec![("a".into(), json!({ "fz": 0.05, "stepZ": 3 }))], spindle_w: 0.0, max_rpm: 24000.0 },
@@ -532,7 +537,10 @@ mod tests {
         let r = check(&i);
         assert_eq!(state(&r, "deep"), State::Warn);
         let job = r.items.iter().find(|i| i.id == "job").unwrap();
-        assert_eq!(job.notes.len(), 1, "{job:?}");
+        assert_eq!((job.notes.len(), job.state), (1, State::Warn), "{job:?}");
+        // a plug that no longer belongs to its pocket is not just a note
+        i.warnings.push("old plug".into());
+        assert_eq!(state(&check(&i), "job"), State::Bad);
         // genau bis zur Opferplatte ist in Ordnung
         assert_eq!(state(&check(&input(&square(-12.5, true), 12.0)), "deep"), State::Ok);
         let mut i = input(&square(-6.0, false), 12.0);

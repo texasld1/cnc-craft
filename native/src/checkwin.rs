@@ -162,6 +162,7 @@ impl App {
             deep: self.tx.raw("stock.tooDeep").split('{').next().unwrap_or("").to_string(),
             warnings,
             nut,
+            serious: vec![self.tx.t("gcw.inlayStale"), self.tx.t("gcw.inlayEdited")],
             cutting: jobcheck::Cutting { material, rec, spindle_w: num("spindleW"), max_rpm: num("maxRpm") },
         };
         let (tx, rx) = mpsc::channel();

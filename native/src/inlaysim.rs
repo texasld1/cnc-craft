@@ -51,6 +51,10 @@ pub struct Fit {
     /// how much the boards would push into each other at the worst place (mm), and where (on the female bed)
     pub overlap: f64,
     pub worst: [f64; 2],
+    /// how much of the flat floor the end mills clear (0..1): pocket, around the plug; None = no end mill or no floor
+    pub cleared: [Option<f64>; 2],
+    /// id of a smaller end mill from the library that would clear noticeably more, and how much then
+    pub better: Option<(String, [Option<f64>; 2])>,
     /// what the grid of the simulation cannot tell apart (mm)
     pub blur: f64,
 }
@@ -58,7 +62,7 @@ impl Fit {
     pub fn fits(&self) -> bool {
         self.overlap <= self.blur
     }
-    /// it goes in with some pressure: a little contact, as in sharp corners that a flat tip cannot reach
+    /// it goes in with some pressure: a little contact
     pub fn tight(&self) -> bool {
         !self.fits() && self.overlap <= 0.25
     }
@@ -129,6 +133,8 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     let mut st = st.clone();
     let mut seed = 7u64;
     let mut art: Vec<Value> = src.iter().filter_map(|&i| p.beds.get(female)?.get(i)).filter(|s| calc::usable(s)).cloned().collect();
+    let art_now = Art::read(&art.iter().collect::<Vec<_>>());
+    art = art_now.placed(set).shapes;
     for s in &mut art {
         calc::make_female(s, set, "preview");
     }
@@ -171,10 +177,42 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     }
     let mut fit = Fit {
         set: set.clone(), art_min: read.min, art_size: read.size, at: calc::layout(set, read.size), female: f, male: m, overlap: 0.0, worst: read.min,
-        blur: 0.05,
+        blur: 0.05, cleared: [None; 2], better: None,
     };
     measure(&mut fit);
+    coverage(&mut fit, &read, tools);
     Ok(fit)
+}
+/// How much the end mills clear, and whether a smaller one from the library would clear noticeably more
+fn coverage(f: &mut Fit, art: &Art, tools: &[Value]) {
+    let (s, at) = (&f.set, f.at);
+    // the area around the plug seen from the artwork: turning it over changes nothing about the sizes
+    let a = [art.min[0] + art.size[0] + at.art[0] - at.area[2], at.area[1] - at.art[1] + art.min[1], art.min[0] + art.size[0] + at.art[0] - at.area[0], at.area[3] - at.art[1] + art.min[1]];
+    let flat = |v: &str, depth, start| calc::tool(tools, v).map(|t| calc::flat_from(t, depth, start));
+    let sides = [(s.clear_tool.as_str(), s.clear_tool2.as_str(), None, flat(&s.v_tool, s.depth, 0.0)), (s.male_clear(), s.male_clear2(), Some(a), flat(s.male_v(), s.total(), s.start()))];
+    let d = |t: &Value| crate::libdata::num(t, "diameter");
+    // the smallest end mill in use decides; candidates: everything in the library that is smaller, at most six sizes
+    let now = sides.map(|(a, b, ..)| calc::smaller(tools, a).find(|t| crate::libdata::id_of(t) == b).or(calc::tool(tools, a)).filter(|t| calc::is_flat(t)).map(d));
+    let mut more: Vec<&Value> = tools.iter().filter(|t| calc::is_flat(t) && d(t) >= 1.0 && now.iter().flatten().any(|n| d(t) < n - 0.05)).collect();
+    more.sort_by(|a, b| d(b).total_cmp(&d(a)));
+    more.dedup_by(|a, b| (d(a) - d(b)).abs() < 0.05);
+    more.truncate(6);
+    let mut table: [Option<Vec<f64>>; 2] = [None, None];
+    for (k, (_, _, area, from)) in sides.iter().enumerate() {
+        if let (Some(n), Some(from)) = (now[k], from) {
+            let bits: Vec<f64> = std::iter::once(n).chain(more.iter().map(|t| d(t).min(n))).collect();
+            table[k] = calc::cleared(&art.loops, *area, *from, &bits);
+        }
+    }
+    f.cleared = [0, 1].map(|k| table[k].as_ref().map(|t| t[0]));
+    let gain = |i: usize| (0..2).filter_map(|k| table[k].as_ref().map(|t| t[i] - t[0])).fold(0.0, f64::max);
+    let best = (1..=more.len()).map(gain).fold(0.0, f64::max);
+    // the largest bit that comes close to the best
+    if best >= 0.03 {
+        if let Some(i) = (1..=more.len()).find(|&i| gain(i) >= best - 0.01) {
+            f.better = Some((crate::libdata::id_of(more[i - 1]).to_string(), [0, 1].map(|k| table[k].as_ref().map(|t| t[i]))));
+        }
+    }
 }
 /// sideways difference that wood takes and the grid cannot tell apart (mm). The rings of the V-bit leave about 0.1 mm in the
 /// very tip of a sharp corner
@@ -356,9 +394,8 @@ mod tests {
                     let wall = places(&f, 0.08).filter(far).map(|p| (overlap_at(&f, p[0], p[1], 0.09, 0.0), p)).fold((0.0, [0.0; 2]), |a, b| if b.0 > a.0 { b } else { a });
                     println!("cells {:.3} {:.3}, overlap {:.3}, walls {wall:.3?}", f.female.field.cell, f.male.field.cell, f.overlap);
                     assert!(wall.0 < 0.05, "{wall:?}");
-                    // a flat tip leaves its radius in sharp corners
-                    let ok = if s.v_tool == "vt" { f.tight() } else { f.fits() };
-                    assert!(ok, "overlap {:.3} mm at {:?} (blur {:.3}) with {s:?}", f.overlap, f.worst, f.blur);
+                    // with a flat tip too: both pieces make room for each other in sharp corners
+                    assert!(f.fits(), "overlap {:.3} mm at {:?} (blur {:.3}) with {s:?}", f.overlap, f.worst, f.blur);
                     // it goes in as deep as promised: glue gap under the star, clearance between the boards
                     let (x, y) = (45.0, 50.0);
                     let (floor, plug) = (f.pocket(x, y).unwrap(), f.plug(x, y).unwrap());
@@ -482,6 +519,181 @@ mod tests {
         bend(p.shapes_mut(), 60.0);
         assert!(p.beds[0].iter().all(|x| calc::tag_of(x).is_some()));
         assert_eq!(calc::links(&p, &t)[0].state, calc::State::Stale);
+    }
+
+    /// C-shapes: around the plug lies a hollow whose mouth is too narrow for the end mill. It has to go in from above; before,
+    /// a block of wood stayed standing there
+    #[test]
+    fn no_wood_stays_in_the_hollows_of_the_plug() {
+        let c_shape = |cx: f64, cy: f64, r: f64, mouth: f64| {
+            let g = (mouth / 2.0 / r).asin();
+            let n = 40;
+            let at = |r: f64, a: f64| [cx + r * a.cos(), cy + r * a.sin()];
+            let a = |i: usize, g: f64| g + (std::f64::consts::TAU - 2.0 * g) * i as f64 / n as f64;
+            let go = (mouth / 2.0 / (r + 4.0)).asin();
+            (0..=n).map(|i| at(r, a(i, g))).chain((0..=n).rev().map(|i| at(r + 4.0, a(i, go)))).collect::<Vec<_>>()
+        };
+        let t = {
+            let mut t = tools();
+            let mut e = t[1].clone();
+            (e["id"], e["diameter"]) = (json!("em8"), json!(3.175));
+            t.push(e);
+            t
+        };
+        let st = Settings::from_map(HashMap::from([("cnc_craft_tool_library".to_string(), json!(t).to_string()), ("cnc_craft_active_tool_id".to_string(), "em".to_string())]));
+        let radii = [2.0, 2.6, 3.4, 4.5, 6.0, 9.0];
+        std::thread::scope(|sc| {
+            for (mouth, a, b) in [(0.6, "em", ""), (3.0, "em", ""), (0.6, "em8", ""), (3.0, "em8", ""), (0.6, "em", "em8"), (3.0, "em", "em8")] {
+                let (t, st) = (&t, &st);
+                sc.spawn(move || {
+                    let mut seed = 3u64;
+                    let mut x = 10.0;
+                    let art: Vec<Value> = radii
+                        .iter()
+                        .map(|&r| {
+                            x += r + 6.0;
+                            let s = poly(&mut seed, &c_shape(x, 30.0, r, mouth));
+                            x += r + 6.0;
+                            s
+                        })
+                        .collect();
+                    let s = Set { fw: 200.0, fh: 60.0, mw: 200.0, mh: 70.0, clear_tool: a.into(), clear_tool2: b.into(), ..set() };
+                    let f = run(&project(art), st, &Texts::new("en"), &s, 0, &(0..radii.len()).collect(), t).unwrap();
+                    assert!(f.fits(), "mouth {mouth} {a} {b}: overlap {:.3} at {:?}", f.overlap, f.worst);
+                    // the middle of every hollow lies at the full depth
+                    let mut x = 10.0;
+                    for r in radii {
+                        x += r + 6.0;
+                        let d = f.plug(x, 30.0).unwrap();
+                        assert!((d - s.clear).abs() < 0.1, "mouth {mouth} {a} {b}, r {r}: {d}");
+                        x += r + 6.0;
+                    }
+                    // all bits of the program really come
+                    let bits: BTreeSet<u8> = f.male.paths.iter().map(|p| p.1).collect();
+                    assert_eq!(bits.len(), if b.is_empty() { 2 } else { 3 }, "{:?}", f.male.warnings);
+                });
+            }
+        });
+    }
+
+    /// Narrow strokes, thin points and sharp corners between branches: with a flat tip neither piece can be cut free there
+    #[test]
+    fn a_flat_tip_makes_room_in_thin_places() {
+        let mut seed = 8u64;
+        let mut art = vec![];
+        for (i, w) in [0.6, 1.0, 1.4, 2.0, 3.0].iter().enumerate() {
+            // a pointed leaf, and a V of two branches
+            let (x, y) = (20.0 + 20.0 * i as f64, 20.0);
+            art.push(poly(&mut seed, &[[x, y], [x + w / 2.0, y + 10.0], [x, y + 24.0], [x - w / 2.0, y + 10.0]]));
+            art.push(poly(&mut seed, &[[x, y + 34.0], [x + 6.0, y + 60.0], [x + 6.0 - w, y + 60.0], [x, y + 41.0], [x - 6.0 + w, y + 60.0], [x - 6.0, y + 60.0]]));
+        }
+        let mut t = tools();
+        t.iter_mut().filter(|x| x["type"] == "vbit").for_each(|x| x["tipDia"] = json!(0.9144));
+        let st = Settings::from_map(HashMap::from([("cnc_craft_tool_library".to_string(), json!(t).to_string()), ("cnc_craft_active_tool_id".to_string(), "em".to_string())]));
+        let s = Set { fw: 130.0, fh: 100.0, mw: 150.0, mh: 100.0, depth: 2.032, ..set() };
+        let f = run(&project(art), &st, &Texts::new("en"), &s, 0, &(0..10).collect(), &t).unwrap();
+        assert!(f.fits(), "overlap {:.3} at {:?}", f.overlap, f.worst);
+    }
+
+    #[test]
+    fn a_second_end_mill_clears_what_the_first_one_cannot() {
+        let t = tools();
+        let go = |a: &str, b: &str| run(&project(artwork()), &settings(), &Texts::new("en"), &Set { clear_tool: a.into(), clear_tool2: b.into(), ..set() }, 0, &(0..4).collect(), &t).unwrap();
+        let (big, both, small) = (go("em", ""), go("em", "em3"), go("em3", ""));
+        for f in [&big, &both, &small] {
+            assert!(f.fits(), "{:.3} at {:?}", f.overlap, f.worst);
+        }
+        let c = |f: &Fit| f.cleared.map(|v| v.unwrap());
+        assert!(c(&both)[0] > c(&big)[0] + 0.05, "{:?} {:?}", c(&big), c(&both));
+        assert_eq!(c(&both), c(&small));
+        assert_eq!(big.better.as_ref().map(|b| b.0.as_str()), Some("em3"));
+        assert!(both.better.is_none());
+        // the number is what the simulation shows: cells of the floor that the end mill has cut
+        let f = &big;
+        let v = calc::flat_from(&t[2], f.set.depth, 0.0);
+        assert!((v - f.set.depth * 30f64.to_radians().tan()).abs() < 1e-9);
+        // the small one only follows the large one: shorter than alone
+        let len = |f: &Fit, bit: u8| f.male.paths.iter().filter(|p| p.1 == bit).map(|p| ((p.0[2] - p.0[0]) as f64).hypot((p.0[3] - p.0[1]) as f64)).sum::<f64>();
+        assert!(len(&both, 1) < 0.6 * len(&small, 0), "{} {}", len(&both, 1), len(&small, 0));
+        // a second bit that is not smaller is left out
+        let f = go("em3", "em");
+        assert!(f.fits() && f.male.paths.iter().map(|p| p.1).collect::<BTreeSet<_>>().len() == 2);
+        assert!(calc::check_female(&Set { clear_tool: "em3".into(), clear_tool2: "em".into(), ..set() }, &Art::read(&artwork().iter().collect::<Vec<_>>()), &t, [600.0, 600.0]).iter().any(|n| n.key == "inlay.e.second"));
+    }
+
+    #[test]
+    fn another_end_mill_for_the_pocket_makes_the_plug_old() {
+        let t = tools();
+        let mut p = project(artwork());
+        let mut ed = Editor::new(3);
+        calc::build(&mut ed, &mut p, &set(), &(0..4).collect(), None, &t).unwrap();
+        let state = |p: &Project| calc::links(p, &t)[0].state;
+        assert_eq!(state(&p), calc::State::Ok);
+        p.beds[0].iter_mut().for_each(|s| s["vClearToolId"] = json!("em3"));
+        assert_eq!(state(&p), calc::State::Stale);
+        // making both again brings the plug along, with its outline
+        let l = calc::links(&p, &t).remove(0);
+        let s = calc::taken_over(&p, &l);
+        assert!(s.same_clear);
+        let src = calc::numbers(&p, 0, &l.id, "f");
+        calc::build(&mut ed, &mut p, &s, &src, Some(&l), &t).unwrap();
+        assert_eq!(state(&p), calc::State::Ok);
+        assert!(p.beds[1].iter().all(|s| s["vClearToolId"] == "em3" || s["inlay"]["part"] == "c" && s["toolId"] == "em3"));
+        // only the plugs, not the outline around them: they can no longer be cleared together
+        p.beds[1].iter_mut().filter(|s| s["inlay"]["part"] == "m").for_each(|s| s["vClearToolId"] = json!("em"));
+        assert_eq!(state(&p), calc::State::Edited);
+        // another bit for the whole plug on purpose stays when both are made again
+        p.beds[1].iter_mut().filter(|s| s["inlay"]["part"] != "c").for_each(|s| s["vClearToolId"] = json!("em"));
+        assert_eq!(state(&p), calc::State::Stale);
+        let l = calc::links(&p, &t).remove(0);
+        let s = calc::taken_over(&p, &l);
+        assert_eq!((s.same_clear, s.clear_tool.as_str(), s.male_clear()), (false, "em3", "em"));
+        let src = calc::numbers(&p, 0, &l.id, "f");
+        calc::build(&mut ed, &mut p, &s, &src, Some(&l), &t).unwrap();
+        assert_eq!(state(&p), calc::State::Ok);
+    }
+
+    #[test]
+    fn the_artwork_is_put_onto_the_female_board() {
+        let t = tools();
+        let mut seed = 9u64;
+        let mut shapes = artwork();
+        // outline of a lid around it, and a part far away
+        shapes.push(poly(&mut seed, &[[10.0, 20.0], [130.0, 20.0], [130.0, 110.0], [10.0, 110.0]]));
+        shapes.push(poly(&mut seed, &[[300.0, 300.0], [310.0, 300.0], [310.0, 310.0]]));
+        let at = |p: &Project, i: usize| crate::shapes::shape_bounds(&p.beds[0][i]).map(|b| [b.min_x / 2.0, b.min_y / 2.0]).unwrap();
+        let art = Art::read(&shapes[..4].iter().collect::<Vec<_>>());
+        let mut p = project(shapes);
+        let (lid, far, star, plain) = (at(&p, 4), at(&p, 5), at(&p, 0), p.beds.clone());
+        let mut ed = Editor::new(3);
+        let s = Set { fx: 5.0, fy: 7.0, fw: 150.0, fh: 120.0, f_place: "center".into(), ..set() };
+        let near = |a: [f64; 2], b: [f64; 2]| assert!((a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6, "{a:?} {b:?}");
+        let want = [5.0 + (150.0 - art.size[0]) / 2.0, 7.0 + (120.0 - art.size[1]) / 2.0];
+        near(art.placed(&s).min, want);
+        let f = run(&p, &settings(), &Texts::new("en"), &s, 0, &(0..4).collect(), &t).unwrap();
+        assert!(f.fits());
+        near(f.art_min, want);
+        calc::build(&mut ed, &mut p, &s, &(0..4).collect(), None, &t).unwrap();
+        let d = [want[0] - art.min[0], want[1] - art.min[1]];
+        near(at(&p, 0), [star[0] + d[0], star[1] + d[1]]);
+        near(at(&p, 4), [lid[0] + d[0], lid[1] + d[1]]);
+        near(at(&p, 5), far);
+        // made again it stays; moved by hand it stays there too
+        let l = calc::links(&p, &t).remove(0);
+        assert_eq!(calc::taken_over(&p, &l).f_place, "center");
+        p.beds[0][..4].iter_mut().for_each(|x| crate::shapes::translate_shape(x, 8.0, -6.0));
+        let s2 = calc::taken_over(&p, &l);
+        assert_eq!(s2.f_place, "free");
+        let now = at(&p, 0);
+        calc::build(&mut ed, &mut p, &s2, &(0..4).collect(), Some(&l), &t).unwrap();
+        near(at(&p, 0), now);
+        ed.undo(&mut p);
+        p.beds[0][..4].iter_mut().for_each(|x| crate::shapes::translate_shape(x, -8.0, 6.0));
+        ed.undo(&mut p);
+        assert_eq!(p.beds[0], plain[0]);
+        // the corners keep the margin, on a tight board less
+        near(art.placed(&Set { f_place: "tr".into(), ..s.clone() }).min, [155.0 - 12.0 - art.size[0], 127.0 - 12.0 - art.size[1]]);
+        near(art.placed(&Set { f_place: "bl".into(), fw: art.size[0] + 4.0, ..s }).min, [7.0, 19.0]);
     }
 
     #[test]

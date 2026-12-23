@@ -96,6 +96,20 @@ fn order_by(lib: &Lib, all: &[Value], by_hand: &[Option<usize>]) -> Vec<(Option<
         for (c, l) in clears {
             push(Some(c), l);
         }
+        // the smaller end mill after it
+        let mut again: Vec<(usize, Vec<Item>)> = vec![];
+        for &k in &list {
+            if let Some(c) = lib.v_clear2(&all[k]) {
+                match again.iter_mut().find(|x| x.0 == c) {
+                    Some(x) => x.1.push(Item::Clear(k)),
+                    None => again.push((c, vec![Item::Clear(k)])),
+                }
+            }
+        }
+        again.sort_by(|a, b| cmp_num(dia(lib, Some(b.0)) - dia(lib, Some(a.0))).unwrap_or(Ordering::Equal));
+        for (c, l) in again {
+            push(Some(c), l);
+        }
         let mut rests: Vec<(usize, Vec<Item>)> = vec![];
         for &k in &list {
             if let Some(r) = lib.rest(&all[k]) {

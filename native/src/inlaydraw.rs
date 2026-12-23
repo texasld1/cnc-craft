@@ -94,15 +94,15 @@ fn fill(loops: &[Vec<[f64; 2]>], w: usize, h: usize, map: impl Fn(f64, f64) -> [
     ColorImage::new([w, h], px)
 }
 
-/// Step 1 and 2: board with sizes, artwork, box of the artwork, origin
-pub fn top_view(ui: &egui::Ui, r: Rect, art: &Art, set: &Set, view: View, pics: &mut Pics, tx: &Texts) {
+/// Step 1 and 2: board with sizes, artwork, box of the artwork, origin. Answer: points on the screen per mm
+pub fn top_view(ui: &egui::Ui, r: Rect, art: &Art, set: &Set, view: View, pics: &mut Pics, tx: &Texts) -> f32 {
     let p = ui.painter().with_clip_rect(r);
     p.rect_filled(r, 6, CANVAS_BG);
     p.rect_stroke(r, 6, Stroke::new(1.0, BORDER_SUBTLE), StrokeKind::Inside);
     let male = view == View::Male;
     let (bw, bh) = if male { (set.mw, set.mh) } else { (set.fw, set.fh) };
     if !(bw > 0.0 && bh > 0.0) {
-        return;
+        return 0.0;
     }
     // room for the sizes on the right and below
     let room = Rect::from_min_max(r.min + vec2(46.0, 26.0), r.max - vec2(74.0, 34.0));
@@ -159,6 +159,19 @@ pub fn top_view(ui: &egui::Ui, r: Rect, art: &Art, set: &Set, view: View, pics: 
     let x = b.max.x + 12.0;
     arrow(&p, pos2(x, b.min.y), pos2(x, b.max.y), MUTED);
     label(&p, pos2(x + 6.0, b.center().y), Align2::LEFT_CENTER, &len(bh), TEXT);
+    // distances to the left and lower edge, as in the fields
+    if view == View::Female {
+        for (from, to, v, side) in [(pos2(b.min.x, a.center().y), pos2(a.min.x + 4.0, a.center().y), at[0], Align2::CENTER_BOTTOM), (pos2(a.center().x, b.max.y), pos2(a.center().x, a.max.y - 4.0), at[1], Align2::LEFT_CENTER)] {
+            if v.abs() as f32 * k > 14.0 {
+                arrow(&p, from, to, ACCENT);
+                let m = from + (to - from) / 2.0 + if side == Align2::LEFT_CENTER { vec2(5.0, 0.0) } else { vec2(0.0, -3.0) };
+                let g = p.layout_no_wrap(num(v), theme::font(9.4, W::Semi), theme::ON_ACCENT);
+                let g_at = side.anchor_size(m, g.size()).min;
+                p.rect_filled(Rect::from_min_size(g_at, g.size()).expand2(vec2(3.0, 1.0)), 3, ACCENT);
+                p.galley(g_at, g, theme::ON_ACCENT);
+            }
+        }
+    }
     // zero point: corner of the bed; on the plug bed the corner of the board
     let o = if male { b.left_bottom() } else { xy(-set.fx, -set.fy) };
     if r.contains(o) {
@@ -171,6 +184,7 @@ pub fn top_view(ui: &egui::Ui, r: Rect, art: &Art, set: &Set, view: View, pics: 
         }
         p.circle_filled(o, 3.5, FLY_TEAL);
     }
+    k
 }
 
 /// The explaining cross-section: angle of the V-bit true, distances readable rather than to scale

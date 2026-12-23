@@ -890,6 +890,7 @@ impl Libs {
             .chain(shapes.iter().filter(|_| k == Kind::Tools).filter_map(|s| s.get("restToolId")?.as_str()))
             // und der Schaftfräser für den flachen Boden beim V-Carve
             .chain(shapes.iter().filter(|_| k == Kind::Tools).filter_map(|s| s.get("vClearToolId")?.as_str()))
+            .chain(shapes.iter().filter(|_| k == Kind::Tools).filter_map(|s| s.get("vClearToolId2")?.as_str()))
             .collect();
         l.items.iter().filter(|x| ids.contains(id_of(x))).cloned().collect()
     }

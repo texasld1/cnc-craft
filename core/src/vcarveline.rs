@@ -1244,6 +1244,46 @@ pub fn center_finish(loops: &[Vec<P>], o: &VOptions, from: P, back: &dyn Fn(f64)
     Some(join(runs, back(deepest), &near, tip_r, tan))
 }
 
+/// INLAY WITH A FLAT TIP: a V-bit with a flat tip does not get all the way down in lines and corners that are narrower than its
+/// floor, so both pieces keep wood there that the other one needs. This run takes it off, once along the middle of the thin
+/// places, with the tip exactly at the height that the other piece has there.
+/// `start` = how deep the face of the plug sits in the pocket. Pocket (`plug` = false): the points of wood between two lines,
+/// where the plug could not be cut free; `loops` then are the outlines and a frame far around them. Plug: its ridges, where the
+/// pocket is not as deep as a pointed bit would make it, by `room` mm more for the glue. None = no centre line
+pub fn inlay_trim(loops: &[Vec<P>], angle: f64, tip_dia: f64, start: f64, room: f64, plug: bool, from: P) -> Option<Vec<Run>> {
+    let tan = jsmath::tan((angle.clamp(10.0, 170.0) / 2.0) * std::f64::consts::PI / 180.0);
+    let tip_r = tip_dia.max(0.0) / 2.0;
+    if !(tip_r > 0.0 && start > 0.0) {
+        return Some(vec![]);
+    }
+    let g = tidy(medial_axis(loops, tan)?.0, tan);
+    // z changes its slope at the width of the tip: a node there
+    let (g, _) = split_at(&g, tip_r);
+    let r_end = if plug { tip_r + start * tan } else { tip_r };
+    let (mut g, above) = split_at(&g, r_end);
+    let mut up = above.into_iter();
+    g.edges.retain(|_| !up.next().unwrap_or(true));
+    let low: Vec<usize> = g.dots.iter().copied().filter(|&n| g.nodes[n][2] < r_end - 1e-6).collect();
+    g.dots = low;
+    let z_of = |p: &mut P3| {
+        let r = p[2];
+        p[2] = if plug { -(start - ((r - tip_r) / tan).max(0.0) + room) } else { -((tip_r - r) / tan).clamp(0.0, start) };
+    };
+    g.nodes.iter_mut().for_each(z_of);
+    for e in &mut g.edges {
+        e.pts.iter_mut().for_each(z_of);
+    }
+    // nothing worth a run
+    let mut deep = g.edges.iter().map(|e| e.pts.iter().any(|p| p[2] < -room - 0.03)).collect::<Vec<_>>().into_iter();
+    g.edges.retain(|_| deep.next().unwrap());
+    let deepest = g.edges.iter().flat_map(|e| &e.pts).fold(0.0f64, |a, p| a.min(p[2]));
+    if g.edges.is_empty() && g.dots.is_empty() {
+        return Some(vec![]);
+    }
+    let mut pos = from;
+    Some(walk(&g, &mut pos, 4.0 + 2.0 * deepest.abs()))
+}
+
 /// nicht tiefer als z: wo die Linie darunter geht, läuft sie auf z weiter (ohne überflüssige Punkte)
 fn clamp(pts: &[P3], z: f64) -> Vec<P3> {
     if pts.iter().all(|p| p[2] >= z) {

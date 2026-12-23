@@ -2082,6 +2082,7 @@ mod tests {
             knife: String::new(),
             warnings: vec![],
             nut: vec![],
+            serious: vec![],
             cutting: crate::jobcheck::Cutting { material: "softwood".into(), rec: Default::default(), spindle_w: 0.0, max_rpm: 0.0 },
         };
         let done = crate::jobcheck::run(&i, &Default::default(), &Default::default());

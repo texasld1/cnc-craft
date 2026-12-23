@@ -5,6 +5,14 @@ name: Native build (test)
 
 on:
   workflow_dispatch:
+    inputs:
+      what:
+        description: What to build
+        type: choice
+        default: Windows only, no tests (about 25 min)
+        options:
+          - Windows only, no tests (about 25 min)
+          - Everything, with tests (over an hour)
 
 permissions:
   contents: read
@@ -14,11 +22,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { platform: macos-15-intel, target: aarch64-apple-darwin, name: mac-apple-silicon }
-          - { platform: macos-15-intel, target: x86_64-apple-darwin, name: mac-intel }
-          - { platform: ubuntu-22.04, target: "", name: linux }
-          - { platform: windows-latest, target: "", name: windows }
+        # "Windows only": a quick installer to try something out; everything else (tests, Mac, Linux) needs the long run
+        include: >-
+          ${{ fromJSON(startsWith(inputs.what, 'Windows')
+          && '[{"platform":"windows-latest","target":"","name":"windows"}]'
+          || '[{"platform":"macos-15-intel","target":"aarch64-apple-darwin","name":"mac-apple-silicon"},
+          {"platform":"macos-15-intel","target":"x86_64-apple-darwin","name":"mac-intel"},
+          {"platform":"ubuntu-22.04","target":"","name":"linux"},
+          {"platform":"windows-latest","target":"","name":"windows"}]') }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
@@ -48,7 +59,7 @@ jobs:
           python3 tools/licenses/generate.py
           git diff --exit-code --stat -- public/licenses
       - name: Tests (ohne Maschine)
-        if: matrix.name == 'linux' || matrix.name == 'windows'
+        if: (matrix.name == 'linux' || matrix.name == 'windows') && !startsWith(inputs.what, 'Windows')
         continue-on-error: true
         # die Schein-Boards laufen in echter Zeit: auf den kleinen Windows-Rechnern ein Test nach dem anderen
         run: cargo test --release --locked ${{ matrix.name == 'windows' && '-- --test-threads=1' || '' }}
@@ -91,7 +102,7 @@ jobs:
   # dasselbe .deb als Flatpak, zur Probe eingerichtet und gestartet
   flatpak:
     needs: build
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !startsWith(inputs.what, 'Windows') }}
     uses: ./.github/workflows/flatpak.yml
     with:
       artifact: cnc-craft-native-linux

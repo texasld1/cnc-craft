@@ -369,6 +369,7 @@ pub(crate) fn expand_ops(shapes_in: &[Value]) -> (Vec<Value>, Vec<Option<usize>>
             }
             set(&mut m, "restToolId", None);
             set(&mut m, "vClearToolId", None);
+            set(&mut m, "vClearToolId2", None);
             set(&mut m, "parentChainId", None);
             set(&mut m, "ops", None);
             if let Some(d) = o.cbore_d {
@@ -539,6 +540,13 @@ impl Lib<'_> {
         let sized = numv(get(self.t(c), "diameter")).is_some_and(|d| d > 0.0);
         (get(self.t(c), "id") != get(self.t(own), "id") && flat && sized).then_some(c)
     }
+    /// a second, smaller end mill after the first one, for the narrow places
+    pub(crate) fn v_clear2(&self, s: &Value) -> Option<usize> {
+        let (first, c, own) = (self.v_clear(s)?, self.get(get(s, "vClearToolId2"))?, self.for_shape(s)?);
+        let d = |t: usize| numv(get(self.t(t), "diameter")).unwrap_or(0.0);
+        let flat = matches!(type_of(self.t(c)), "" | "endmill" | "bullnose" | "facemill");
+        (flat && d(c) > 0.0 && d(c) < d(first) && get(self.t(c), "id") != get(self.t(own), "id")).then_some(c)
+    }
 }
 pub(crate) fn type_of(t: &Value) -> &str {
     s_of(t, "type").unwrap_or("")
@@ -621,7 +629,8 @@ pub fn run(a: &Value) -> Result<Value, String> {
         }
         // V-Carve mit flachem Boden: der Schaftfräser kommt vor dem Stichel
         let v_clear = lib.v_clear(s);
-        if let Some(c) = v_clear {
+        let v_clear2 = lib.v_clear2(s);
+        for c in v_clear.into_iter().chain(v_clear2) {
             if !tools.contains(&c) {
                 tools.push(c);
             }
@@ -947,7 +956,12 @@ pub fn run(a: &Value) -> Result<Value, String> {
         if let Some(p) = v_clear.and_then(pos_of) {
             o.insert("vClearTool".into(), json!(p));
         }
-        let v_start = if mode == "vplug" {
+        if let Some(p) = v_clear2.and_then(pos_of) {
+            o.insert("vClearTool2".into(), json!(p));
+        }
+        // pocket of an inlay: how deep the plug will sit in it (millgcode::mill_vtrim)
+        let fit = mode == "vcarve" && s_of(s, "vArea").as_deref() == Some("fit");
+        let v_start = if mode == "vplug" || fit {
             match get(s, "vStart") {
                 None | Some(Value::Null) => 0.0,
                 v => js_max(0.0, jn(v)),
@@ -956,7 +970,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
             0.0
         };
         o.insert("vStart".into(), n(v_start, &mut ok));
-        if let Some(a) = s_of(s, "vArea").filter(|a| mode == "vplug" && !a.is_empty()) {
+        if let Some(a) = s_of(s, "vArea").filter(|a| if mode == "vplug" { !a.is_empty() && *a != "fit" } else { fit }) {
             o.insert("vArea".into(), json!(a));
         }
         // V-Carve auf der Mittellinie (vcarveline.rs): nur dazuschreiben, wenn es eingeschaltet ist

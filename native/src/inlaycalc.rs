@@ -11,7 +11,7 @@ use crate::edit::{new_id, Editor};
 use crate::libdata::{self, id_of};
 use crate::polyoffset::{point_in_poly, polygon_area};
 use crate::project::{Project, MM_TO_PX};
-use crate::shapes::{group_bounds, is_closed_shape, shape_to_paths, Bounds};
+use crate::shapes::{group_bounds, is_closed_shape, shape_bounds, shape_to_paths, translate_shape, Bounds};
 use crate::vcarve::{flat_reach, vcarve_paths, VOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -29,11 +29,17 @@ pub struct Set {
     pub ft: f64,
     pub fx: f64,
     pub fy: f64,
+    /// place of the artwork on the female board: "center" | "bl" | "br" | "tl" | "tr" | "free" (`f_off` = distance from the left
+    /// and lower edge); empty = stay where it is
+    pub f_place: String,
+    pub f_off: [f64; 2],
     pub depth: f64,
     pub gap: f64,
     pub clear: f64,
     /// ids in the tool library; empty clearing bit = the V-bit clears on its own
     pub clear_tool: String,
+    /// smaller end mill for the places the first one does not fit into; empty = none
+    pub clear_tool2: String,
     pub v_tool: String,
     /// male board
     pub mw: f64,
@@ -50,14 +56,15 @@ pub struct Set {
     pub same_clear: bool,
     pub m_v_tool: String,
     pub m_clear_tool: String,
+    pub m_clear_tool2: String,
     pub cutout: bool,
 }
 impl Default for Set {
     fn default() -> Self {
         Set {
-            fw: 300.0, fh: 200.0, ft: 19.05, fx: 0.0, fy: 0.0, depth: 3.81, gap: 0.508, clear: 1.016, clear_tool: String::new(), v_tool: String::new(),
+            fw: 300.0, fh: 200.0, ft: 19.05, fx: 0.0, fy: 0.0, f_place: String::new(), f_off: [0.0; 2], depth: 3.81, gap: 0.508, clear: 1.016, clear_tool: String::new(), clear_tool2: String::new(), v_tool: String::new(),
             mw: 0.0, mh: 0.0, mt: 12.7, margin: 12.7, sides: [12.7; 4], area: "min".into(), place: "center".into(),
-            same_v: true, same_clear: true, m_v_tool: String::new(), m_clear_tool: String::new(), cutout: true,
+            same_v: true, same_clear: true, m_v_tool: String::new(), m_clear_tool: String::new(), m_clear_tool2: String::new(), cutout: true,
         }
     }
 }
@@ -78,6 +85,25 @@ impl Set {
     }
     pub fn male_clear(&self) -> &str {
         if self.same_clear { &self.clear_tool } else { &self.m_clear_tool }
+    }
+    pub fn male_clear2(&self) -> &str {
+        if self.same_clear { &self.clear_tool2 } else { &self.m_clear_tool2 }
+    }
+    /// lower left corner of artwork of this size on the female bed; `now` = where it lies
+    pub fn female_at(&self, size: P, now: P) -> P {
+        let (r, t) = (self.fx + self.fw - size[0], self.fy + self.fh - size[1]);
+        // the corners keep the margin that the plug has too, on a small board less
+        let m = |free: f64| self.margin.min(free / 2.0).max(0.0);
+        let (mx, my) = (m(self.fw - size[0]), m(self.fh - size[1]));
+        match self.f_place.as_str() {
+            "center" => [(self.fx + r) / 2.0, (self.fy + t) / 2.0],
+            "bl" => [self.fx + mx, self.fy + my],
+            "br" => [r - mx, self.fy + my],
+            "tl" => [self.fx + mx, t - my],
+            "tr" => [r - mx, t - my],
+            "free" => [self.fx + self.f_off[0], self.fy + self.f_off[1]],
+            _ => now,
+        }
     }
     /// margins actually used: left, right, bottom, top
     pub fn margins(&self) -> [f64; 4] {
@@ -154,6 +180,20 @@ impl Art {
         let inside = |i: usize, j: usize| i != j && !a.loops[i].is_empty() && point_in_poly(a.loops[i][0][0], a.loops[i][0][1], &a.loops[j]);
         a.level = (0..a.loops.len()).map(|i| (0..a.loops.len()).filter(|&j| inside(i, j)).count()).collect();
         a.crossings = crossings(&a.loops);
+        a
+    }
+    /// the artwork at its place on the female board
+    pub fn placed(&self, set: &Set) -> Art {
+        let at = set.female_at(self.size, self.min);
+        let d = [at[0] - self.min[0], at[1] - self.min[1]];
+        let mut a = self.clone();
+        if d == [0.0; 2] || a.shapes.is_empty() {
+            return a;
+        }
+        a.shapes.iter_mut().for_each(|s| translate_shape(s, d[0] * MM_TO_PX, d[1] * MM_TO_PX));
+        for p in a.loops.iter_mut().flatten().chain(a.crossings.iter_mut()).chain([&mut a.min]) {
+            *p = [p[0] + d[0], p[1] + d[1]];
+        }
         a
     }
     /// outlines that stay standing inside the artwork (the hole of an O)
@@ -338,7 +378,24 @@ pub fn check_female(set: &Set, art: &Art, tools: &[Value], bed: P) -> Vec<Note> 
         _ => out.push(err("inlay.e.noV", &[])),
     }
     flute(&mut out, tools, &set.clear_tool, set.depth, true);
+    second(&mut out, tools, &set.clear_tool, &set.clear_tool2, set.depth);
     out
+}
+/// Can the second end mill follow the first one? If not, it is left out
+fn second(out: &mut Vec<Note>, tools: &[Value], first: &str, id: &str, depth: f64) {
+    if id.is_empty() {
+        return;
+    }
+    if smaller(tools, first).any(|t| id_of(t) == id) {
+        flute(out, tools, id, depth, false);
+    } else {
+        out.push(warn("inlay.e.second", &[]));
+    }
+}
+/// end mills that can follow this one
+pub fn smaller<'a>(tools: &'a [Value], first: &str) -> impl Iterator<Item = &'a Value> {
+    let d = tool(tools, first).map_or(0.0, |t| libdata::num(t, "diameter"));
+    tools.iter().filter(move |t| is_flat(t) && libdata::num(t, "diameter") < d - EPS)
 }
 /// Is the clearing bit usable and are its flutes long enough?
 fn flute(out: &mut Vec<Note>, tools: &[Value], id: &str, depth: f64, slow: bool) {
@@ -401,6 +458,9 @@ pub fn check_male(set: &Set, art: &Art, tools: &[Value], bed: P) -> Vec<Note> {
     if !(set.same_clear && set.male_clear().is_empty()) {
         flute(&mut out, tools, set.male_clear(), if cut { set.mt } else { set.total() }, !set.same_clear);
     }
+    if !(set.same_clear && set.male_clear2().is_empty()) {
+        second(&mut out, tools, set.male_clear(), set.male_clear2(), set.total());
+    }
     if cut && tool(tools, set.male_clear()).is_none() {
         out.push(err("inlay.e.cutTool", &[]));
     }
@@ -408,6 +468,131 @@ pub fn check_male(set: &Set, art: &Art, tools: &[Value], bed: P) -> Vec<Note> {
         out.push(warn("inlay.e.rim", &[]));
     }
     out
+}
+
+// ------------------------------------------------------------------ how much an end mill clears
+
+/// Squared distance of every cell to the next cell that is set (in cells), exact (Felzenszwalb and Huttenlocher)
+fn distances(on: &[bool], nx: usize, ny: usize) -> Vec<f32> {
+    const FAR: f32 = 1e12;
+    let line = |f: &[f32], out: &mut [f32], v: &mut Vec<usize>, z: &mut Vec<f32>| {
+        v.clear();
+        z.clear();
+        for q in 0..f.len() {
+            if f[q] >= FAR {
+                continue;
+            }
+            let g = f[q] + (q * q) as f32;
+            while let Some(&k) = v.last() {
+                let s = (g - f[k] - (k * k) as f32) / (2 * (q - k)) as f32;
+                if s > *z.last().unwrap() {
+                    v.push(q);
+                    z.push(s);
+                    break;
+                }
+                v.pop();
+                z.pop();
+            }
+            if v.is_empty() {
+                v.push(q);
+                z.push(f32::NEG_INFINITY);
+            }
+        }
+        let mut k = 0;
+        for (q, o) in out.iter_mut().enumerate() {
+            if v.is_empty() {
+                *o = FAR;
+                continue;
+            }
+            while k + 1 < v.len() && z[k + 1] < q as f32 {
+                k += 1;
+            }
+            let d = q as f32 - v[k] as f32;
+            *o = d * d + f[v[k]];
+        }
+    };
+    let mut d: Vec<f32> = on.iter().map(|&b| if b { 0.0 } else { FAR }).collect();
+    let (mut v, mut z) = (Vec::new(), Vec::new());
+    let (mut col, mut out) = (vec![0.0; ny], vec![0.0; ny]);
+    for i in 0..nx {
+        for j in 0..ny {
+            col[j] = d[j * nx + i];
+        }
+        line(&col, &mut out, &mut v, &mut z);
+        for j in 0..ny {
+            d[j * nx + i] = out[j];
+        }
+    }
+    let mut row = vec![0.0; nx];
+    for j in 0..ny {
+        line(&d[j * nx..(j + 1) * nx], &mut row, &mut v, &mut z);
+        d[j * nx..(j + 1) * nx].copy_from_slice(&row);
+    }
+    d
+}
+/// How much of the flat floor end mills of these diameters reach (0..1 each): of the pocket, or with `area` of the floor around
+/// the plug (x0, y0, x1, y1 in the coordinates of the outlines). None = there is no flat floor
+pub fn cleared(loops: &[Vec<P>], area: Option<[f64; 4]>, d_flat: f64, bits: &[f64]) -> Option<Vec<f64>> {
+    let big = bits.iter().fold(0.0f64, |a, b| a.max(*b)) / 2.0;
+    let mut b = area.unwrap_or([f64::MAX, f64::MAX, f64::MIN, f64::MIN]);
+    if area.is_none() {
+        for p in loops.iter().flatten() {
+            b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+        }
+    }
+    let pad = if area.is_some() { big + d_flat + 1.0 } else { 0.5 };
+    let (w, h) = (b[2] - b[0] + 2.0 * pad, b[3] - b[1] + 2.0 * pad);
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let c = (w.max(h) / 1400.0).max(0.05);
+    let (nx, ny) = ((w / c).ceil() as usize, (h / c).ceil() as usize);
+    let (x0, y0) = (b[0] - pad, b[1] - pad);
+    // true = wood that stays: outside of the pocket, or the plug
+    let mut wall = vec![area.is_none(); nx * ny];
+    let mut xs: Vec<f64> = Vec::new();
+    for j in 0..ny {
+        let y = y0 + (j as f64 + 0.5) * c;
+        xs.clear();
+        for l in loops {
+            for i in 0..l.len() {
+                let (p, q) = (l[i], l[(i + 1) % l.len()]);
+                if (p[1] > y) != (q[1] > y) {
+                    xs.push(p[0] + (q[0] - p[0]) * (y - p[1]) / (q[1] - p[1]));
+                }
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        for s in xs.chunks_exact(2) {
+            let at = |x: f64| ((x - x0) / c - 0.5).ceil().clamp(0.0, nx as f64) as usize;
+            wall[j * nx + at(s[0])..j * nx + at(s[1])].fill(area.is_some());
+        }
+    }
+    let d = distances(&wall, nx, ny);
+    let far = |mm: f64| ((mm / c) * (mm / c)) as f32;
+    let inside = |k: usize| area.is_none_or(|a| {
+        let (x, y) = (x0 + ((k % nx) as f64 + 0.5) * c, y0 + ((k / nx) as f64 + 0.5) * c);
+        x >= a[0] && x <= a[2] && y >= a[1] && y <= a[3]
+    });
+    let floor: Vec<usize> = (0..nx * ny).filter(|&k| d[k] >= far(d_flat + c / 2.0) && inside(k)).collect();
+    if (floor.len() as f64) * c * c < 1.0 {
+        return None;
+    }
+    Some(
+        bits.iter()
+            .map(|bit| {
+                let r = bit / 2.0;
+                let centre: Vec<bool> = d.iter().map(|&v| v >= far(d_flat + r)).collect();
+                let e = distances(&centre, nx, ny);
+                // a cell beside the edge is only half in reach
+                floor.iter().filter(|&&k| e[k] <= far(r + c)).count() as f64 / floor.len() as f64
+            })
+            .collect(),
+    )
+}
+/// distance from the wall where the floor of pocket or plug begins
+pub fn flat_from(t: &Value, depth: f64, start: f64) -> f64 {
+    flat_reach(&options(t, depth, start)).0
 }
 
 // ------------------------------------------------------------------ making the shapes
@@ -485,8 +670,12 @@ pub fn make_female(s: &mut Value, set: &Set, id: &str) {
     put(s, "millingDepth", json!(-set.depth));
     set_tool(s, "toolId", &set.v_tool);
     set_tool(s, "vClearToolId", &set.clear_tool);
+    set_tool(s, "vClearToolId2", &set.clear_tool2);
     // a start height, tabs, further operations or an extra depth would spoil the fit
-    drop_keys(s, &["vStart", "vArea", "millStart", "tabs", "tabN", "tabPts", "tabMode", "ops", "restToolId"]);
+    drop_keys(s, &["millStart", "tabs", "tabN", "tabPts", "tabMode", "ops", "restToolId"]);
+    // a flat tip leaves wood in thin places: both pieces make room there for each other
+    put(s, "vArea", json!("fit"));
+    put(s, "vStart", json!(set.start()));
     // one run along the centre line: sharp corners, and both pieces have the same walls there
     if s.get("vCenter").is_none() {
         put(s, "vCenter", json!(true));
@@ -530,6 +719,9 @@ pub fn make_male(art: &Art, set: &Set, tools: &[Value], id: &str, female: &[&Val
     }
     if !set.male_clear().is_empty() {
         milled.insert("vClearToolId".into(), json!(set.male_clear()));
+        if !set.male_clear2().is_empty() {
+            milled.insert("vClearToolId2".into(), json!(set.male_clear2()));
+        }
     }
     let group = format!("grp-{}", new_id(seed));
     milled.insert("groupId".into(), json!(group));
@@ -645,7 +837,13 @@ pub fn links(p: &Project, tools: &[Value]) -> Vec<Link> {
             let (f, m) = (parts(p, female, id, "f"), parts(p, male, id, "m"));
             let mut key = m.clone();
             key.push(b);
-            let state = if !same_signature(&signature(&f), &sig("fs")) || link["fk"] != json!(cut_key(&f, tools)) {
+            let state = if bits(&f).is_none() || set.same_clear && bits(&key).is_some() && bits(&f) != bits(&key) {
+                // other end mills for the pocket: the plug would still be cut with the old ones
+                State::Stale
+            } else if bits(&key).is_none() {
+                // outline and plugs have to be cleared together
+                State::Edited
+            } else if !same_signature(&signature(&f), &sig("fs")) || link["fk"] != json!(cut_key(&f, tools)) {
                 State::Stale
             } else if !same_signature(&signature(&m), &sig("ms")) || link["mk"] != json!(cut_key(&key, tools)) {
                 State::Edited
@@ -656,6 +854,13 @@ pub fn links(p: &Project, tools: &[Value]) -> Vec<Link> {
         }
     }
     out
+}
+
+/// The end mills of these shapes, if all have the same ones
+fn bits<'a>(shapes: &[&'a Value]) -> Option<[&'a str; 2]> {
+    let of = |s: &'a Value| [libdata::text(s, "vClearToolId"), libdata::text(s, "vClearToolId2")];
+    let first = of(shapes.first()?);
+    shapes.iter().all(|s| of(s) == first).then_some(first)
 }
 
 /// Settings with what was changed at the pocket itself since (depth, bits)
@@ -672,9 +877,45 @@ pub fn taken_over(p: &Project, l: &Link) -> Set {
         if !v.is_empty() {
             set.v_tool = v.to_string();
         }
+        // other end mills chosen for the plug by hand stay; otherwise it follows the pocket
+        let mut m = parts(p, l.male, &l.id, "m");
+        m.extend(parts(p, l.male, &l.id, "b"));
+        if let Some([a, b]) = bits(&m).filter(|b| *b != [set.male_clear(), set.male_clear2()] && bits(&f) != Some(*b)) {
+            (set.same_clear, set.m_clear_tool, set.m_clear_tool2) = (false, a.to_string(), b.to_string());
+        }
         set.clear_tool = libdata::text(s, "vClearToolId").to_string();
+        set.clear_tool2 = libdata::text(s, "vClearToolId2").to_string();
+    }
+    // the pocket was moved on the bed: it stays there
+    let own: Vec<Value> = f.iter().map(|s| (*s).clone()).collect();
+    if let Some(b) = group_bounds(&own) {
+        let now = [b.min_x / MM_TO_PX, b.min_y / MM_TO_PX];
+        let at = set.female_at([b.max_x / MM_TO_PX - now[0], b.max_y / MM_TO_PX - now[1]], now);
+        if set.f_place.is_empty() || (at[0] - now[0]).abs() > 0.01 || (at[1] - now[1]).abs() > 0.01 {
+            set.f_place = "free".into();
+            set.f_off = [now[0] - set.fx, now[1] - set.fy];
+        }
     }
     set
+}
+
+/// Bring the artwork to its place on the female board. What lies around it on the bed (the outline of a lid, for instance)
+/// moves along, so that the drawing keeps together
+fn move_to_place(bed: &mut [Value], src: &[usize], set: &Set) {
+    let own: Vec<Value> = src.iter().map(|&i| bed[i].clone()).collect();
+    let Some(b) = group_bounds(&own) else { return };
+    let now = [b.min_x / MM_TO_PX, b.min_y / MM_TO_PX];
+    let at = set.female_at([b.max_x / MM_TO_PX - now[0], b.max_y / MM_TO_PX - now[1]], now);
+    let d = [(at[0] - now[0]) * MM_TO_PX, (at[1] - now[1]) * MM_TO_PX];
+    if d[0].abs() < 1e-6 && d[1].abs() < 1e-6 {
+        return;
+    }
+    for (i, s) in bed.iter_mut().enumerate() {
+        let near = || shape_bounds(s).is_some_and(|o| o.min_x < b.max_x && o.max_x > b.min_x && o.min_y < b.max_y && o.max_y > b.min_y);
+        if src.contains(&i) || near() {
+            translate_shape(s, d[0], d[1]);
+        }
+    }
 }
 
 /// Make or remake an inlay as ONE step of undo. `src` = numbers of the artwork on the female bed, `link` = the inlay to remake.
@@ -687,6 +928,7 @@ pub fn build(ed: &mut Editor, p: &mut Project, set: &Set, src: &BTreeSet<usize>,
     }
     let before = p.beds.clone();
     let id = link.map_or_else(|| new_id(&mut ed.seed), |l| l.id.clone());
+    move_to_place(&mut p.beds[female], &list, set);
     for &i in &list {
         make_female(&mut p.beds[female][i], set, &id);
     }

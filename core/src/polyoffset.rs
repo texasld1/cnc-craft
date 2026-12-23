@@ -175,36 +175,51 @@ fn surely_covered(pts: &[P], reach: f64) -> bool {
     true
 }
 
-fn offset_once(polygon: &[P], d: f64, arc_tol: f64) -> Vec<Vec<P>> {
-    let mut pts = clean_polygon(polygon);
-    if pts.len() < 3 {
+/// Hollows that an outward offset closes off (`d` > 0): places outside the outline with room for a cutter, whose mouth is too
+/// narrow for it to get in from the side. `offset_polygon` only names the outer edge. Answer: counter-clockwise outlines
+pub fn offset_hollows(polygon: &[P], d: f64, arc_tol: f64) -> Vec<Vec<P>> {
+    if !(d > 1e-9) {
         return vec![];
     }
-    if polygon_area(&pts) < 0.0 {
-        pts.reverse();
+    let once = |d: f64| -> Vec<Vec<P>> {
+        let Some((pts, loops)) = all_loops(polygon, d, arc_tol) else { return vec![] };
+        let mut out: Vec<Vec<P>> = Vec::new();
+        for mut l in loops {
+            // the outer edge runs counter-clockwise, the edge of a hollow the other way round
+            if l.len() < 3 || polygon_area(&l) >= -1e-6 || point_in_poly((l[0][0] + l[1][0]) / 2.0, (l[0][1] + l[1][1]) / 2.0, &pts) {
+                continue;
+            }
+            l.reverse();
+            let near = |o: &Vec<P>| (o[0][0] - l[0][0]).abs() < d && point_in_poly(o[0][0], o[0][1], &l) || point_in_poly(l[0][0], l[0][1], o);
+            if !out.iter().any(near) {
+                out.push(l);
+            }
+        }
+        out
+    };
+    // a crossing exactly on a corner can be missed (see `offset_polygon`): then a tiny bit more or less finds it
+    let mut best = once(d);
+    for f in [1.0 + 1e-6, 1.0 - 1e-6] {
+        let again = once(d * f);
+        if again.len() > best.len() {
+            best = again;
+        }
     }
+    best
+}
+
+fn offset_once(polygon: &[P], d: f64, arc_tol: f64) -> Vec<Vec<P>> {
     if d.abs() < 1e-9 {
-        return vec![pts];
+        let mut pts = clean_polygon(polygon);
+        if polygon_area(&pts) < 0.0 {
+            pts.reverse();
+        }
+        return if pts.len() < 3 { vec![] } else { vec![pts] };
     }
-
-    let (raw, arc) = build_raw_offset(&pts, d, arc_tol);
-    let pieces = split_at_intersections(&raw, &arc);
-
-    // Nur Stücke behalten, die weit genug weg liegen. Eingefügte Bögen sind nur Sehnen (bis arc_tol zu nah),
-    // verschobene Kanten liegen genau auf |d| – für sie gilt die enge Grenze
-    let arc_min = d.abs() - (arc_tol * 2.0 + 1e-6);
-    let edge_min = d.abs() * (1.0 - 1e-9) - 1e-9;
-    let grid = SegmentGrid::new(&pts);
-    let kept: Vec<Piece> = pieces
-        .into_iter()
-        .filter(|pc| {
-            let (mx_, my_) = ((pc.a[0] + pc.b[0]) / 2.0, (pc.a[1] + pc.b[1]) / 2.0);
-            !grid.nearer_than(mx_, my_, if pc.arc { arc_min } else { edge_min })
-        })
-        .collect();
+    let Some((pts, loops)) = all_loops(polygon, d, arc_tol) else { return vec![] };
 
     // Eine fertige Kontur liegt komplett auf einer Seite -> ein Test pro Kontur reicht
-    let mut loops: Vec<Vec<P>> = chain_pieces(&kept, mx(arc_tol * 4.0, d.abs() * 0.05))
+    let mut loops: Vec<Vec<P>> = loops
         .into_iter()
         .filter(|l| {
             if l.len() < 3 || polygon_area(l) <= 1e-6 {
@@ -243,6 +258,35 @@ fn offset_once(polygon: &[P], d: f64, arc_tol: f64) -> Vec<Vec<P>> {
         }
     }
     out
+}
+
+/// All closed lines at the distance |d| from the outline, before sorting out: (cleaned outline, lines)
+fn all_loops(polygon: &[P], d: f64, arc_tol: f64) -> Option<(Vec<P>, Vec<Vec<P>>)> {
+    let mut pts = clean_polygon(polygon);
+    if pts.len() < 3 {
+        return None;
+    }
+    if polygon_area(&pts) < 0.0 {
+        pts.reverse();
+    }
+
+    let (raw, arc) = build_raw_offset(&pts, d, arc_tol);
+    let pieces = split_at_intersections(&raw, &arc);
+
+    // Nur Stücke behalten, die weit genug weg liegen. Eingefügte Bögen sind nur Sehnen (bis arc_tol zu nah),
+    // verschobene Kanten liegen genau auf |d| – für sie gilt die enge Grenze
+    let arc_min = d.abs() - (arc_tol * 2.0 + 1e-6);
+    let edge_min = d.abs() * (1.0 - 1e-9) - 1e-9;
+    let grid = SegmentGrid::new(&pts);
+    let kept: Vec<Piece> = pieces
+        .into_iter()
+        .filter(|pc| {
+            let (mx_, my_) = ((pc.a[0] + pc.b[0]) / 2.0, (pc.a[1] + pc.b[1]) / 2.0);
+            !grid.nearer_than(mx_, my_, if pc.arc { arc_min } else { edge_min })
+        })
+        .collect();
+    let loops = chain_pieces(&kept, mx(arc_tol * 4.0, d.abs() * 0.05));
+    Some((pts, loops))
 }
 
 /// Douglas-Peucker auf einem Abschnitt-Stapel (gemeinsamer Teil von simplify_polygon und simplify_polyline)
@@ -695,6 +739,24 @@ pub fn parts(a: &serde_json::Value) -> Result<serde_json::Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hollows_behind_a_narrow_mouth_are_found() {
+        // a frame with a slit of 1 mm: 20 × 20 mm inside
+        let c: Vec<P> = vec![[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [15.5, 30.0], [15.5, 25.0], [25.0, 25.0], [25.0, 5.0], [5.0, 5.0], [5.0, 25.0], [14.5, 25.0], [14.5, 30.0], [0.0, 30.0]];
+        for (d, side) in [(1.0, 18.0), (3.0, 14.0), (8.0, 4.0)] {
+            let h = offset_hollows(&c, d, 0.01);
+            assert_eq!(h.len(), 1, "{d}");
+            // next to the slit the corners are rounded a little
+            assert!((polygon_area(&h[0]) - side * side).abs() < 1.0, "{d}: {}", polygon_area(&h[0]));
+            // the outer edge is the same as before
+            assert_eq!(offset_polygon(&c, d, 0.01).len(), 1);
+        }
+        assert!(offset_hollows(&c, 10.5, 0.01).is_empty());
+        // wide enough from the side: no hollow
+        assert!(offset_hollows(&c, 0.4, 0.01).is_empty());
+        assert!(offset_hollows(&[[0.0, 0.0], [9.0, 0.0], [9.0, 9.0], [0.0, 9.0]], 2.0, 0.01).is_empty());
+    }
     use serde_json::Value;
 
     fn square(s: f64) -> Vec<P> {

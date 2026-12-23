@@ -66,6 +66,8 @@ struct Wiz {
     link: Option<String>,
     name: String,
     shapes: Vec<Value>,
+    /// the artwork as it lies on the bed, and at its place on the board
+    raw: Art,
     art: Art,
     /// the male board follows the suggested size until it is changed by hand
     auto_m: bool,
@@ -141,7 +143,7 @@ fn take_board(set: &mut Set, st: &Settings, female: usize, bed: [f64; 2]) {
 impl Wiz {
     fn new(set: Set, female: usize, ids: Vec<String>) -> Wiz {
         Wiz {
-            step: 0, set, female, ids, link: None, name: String::new(), shapes: vec![], art: Art::default(), auto_m: true, view: View::Female, exploded: false, origin: false, paths: false,
+            step: 0, set, female, ids, link: None, name: String::new(), shapes: vec![], raw: Art::default(), art: Art::default(), auto_m: true, view: View::Female, exploded: false, origin: false, paths: false,
             preset: String::new(), preset_name: String::new(), saving: false, job: None, asked: None, fit: None, cut_y: f64::NAN, pics: Default::default(),
         }
     }
@@ -153,18 +155,28 @@ impl Wiz {
     fn follow(&mut self, p: &crate::project::Project) {
         let now: Vec<Value> = self.src(p).iter().map(|&i| p.beds[self.female][i].clone()).collect();
         if now != self.shapes {
-            self.art = Art::read(&now.iter().collect::<Vec<_>>());
+            self.raw = Art::read(&now.iter().collect::<Vec<_>>());
             self.shapes = now;
             self.asked = None;
             self.fit = None;
             self.pics = Default::default();
         }
+        self.art = self.raw.placed(&self.set);
         if self.auto_m {
             let s = self.set.suggested(self.art.size);
             // rounded up a little, so that the value reads well and never is too small
             let q = if unitfld::inch() { 0.254 } else { 0.1 };
             (self.set.mw, self.set.mh) = ((s[0] / q - 1e-6).ceil() * q, (s[1] / q - 1e-6).ceil() * q);
         }
+    }
+    /// pull the artwork over the board, `k` points per mm. It stays on the board as long as it is not larger
+    fn drag(&mut self, d: egui::Vec2, k: f64) {
+        let (s, a) = (&mut self.set, &self.art);
+        let at = [a.min[0] - s.fx + f64::from(d.x) / k, a.min[1] - s.fy - f64::from(d.y) / k];
+        let keep = |v: f64, free: f64| if free >= 0.0 { v.clamp(0.0, free) } else { v };
+        s.f_off = [keep(at[0], s.fw - a.size[0]), keep(at[1], s.fh - a.size[1])];
+        s.f_place = "free".into();
+        self.art = self.raw.placed(&self.set);
     }
     fn notes(&self, tools: &[Value], bed: [f64; 2]) -> [Vec<Note>; 2] {
         [calc::check_female(&self.set, &self.art, tools, bed), if self.art.shapes.is_empty() { vec![] } else { calc::check_male(&self.set, &self.art, tools, bed) }]
@@ -245,7 +257,7 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     was != *on
 }
 /// a bit with its picture; Some = another one was chosen
-fn bit_row(ui: &mut egui::Ui, name: &str, label: &str, tools: &[Value], id: &str, fits: fn(&Value) -> bool, none: &str, extra: &str) -> Option<String> {
+fn bit_row(ui: &mut egui::Ui, name: &str, label: &str, tools: &[Value], id: &str, fits: &dyn Fn(&Value) -> bool, none: &str, extra: &str) -> Option<String> {
     let mut out = None;
     let i = tools.iter().position(|t| !id.is_empty() && id_of(t) == id);
     ui.horizontal(|ui| {
@@ -330,10 +342,51 @@ fn tabs(ui: &mut egui::Ui, tx: &Texts, step: usize, marks: [Option<Level>; 3]) -
 
 // ------------------------------------------------------------------ the steps
 
+/// the smaller end mill for tight places; only offered when there is one
+fn second_bit(ui: &mut egui::Ui, name: &str, tx: &Texts, tools: &[Value], first: &str, id: &mut String) {
+    if calc::smaller(tools, first).next().is_none() && id.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    let fits = |t: &Value| calc::smaller(tools, first).any(|s| id_of(s) == id_of(t));
+    if let Some(v) = bit_row(ui, name, &tx.t("inlay.clearBit2"), tools, id, &fits, &tx.t("inlay.noBit2"), &tx.t("inlay.bit2Info")) {
+        *id = v;
+    }
+}
+
 fn left_female(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
     look::card(ui, "", |ui| {
         head(ui, &tx.t("inlay.mat"), &tx.t("inlay.curBed"));
         fields(ui, &mut [(tx.t("inlay.w"), &mut w.set.fw), (tx.t("inlay.h"), &mut w.set.fh), (tx.t("inlay.t"), &mut w.set.ft)]);
+    });
+    look::card(ui, "", |ui| {
+        head(ui, &tx.t("inlay.place"), "");
+        let known = matches!(w.set.f_place.as_str(), "center" | "bl" | "br" | "tl" | "tr");
+        let mut opts: Vec<(String, String)> = ["center", "bl", "br", "tl", "tr"].iter().map(|k| (k.to_string(), tx.t(&format!("inlay.pl.{k}")))).collect();
+        if !known {
+            opts.insert(0, ("free".into(), tx.t("inlay.pl.free")));
+        }
+        if let Some(v) = rpanel::combo(ui, "inlay-fplace", if known { &w.set.f_place } else { "free" }, &opts, ui.available_width() - 4.0, true) {
+            if v == "free" {
+                w.set.f_off = [w.art.min[0] - w.set.fx, w.art.min[1] - w.set.fy];
+            }
+            w.set.f_place = v;
+        }
+        ui.add_space(4.0);
+        let mut off = [w.art.min[0] - w.set.fx, w.art.min[1] - w.set.fy];
+        let [x, y] = &mut off;
+        if fields(ui, &mut [(tx.t("inlay.offL"), x), (tx.t("inlay.offB"), y)]).is_some() {
+            w.set.f_off = off;
+            w.set.f_place = "free".into();
+        }
+        ui.add_space(4.0);
+        let (over, big) = off_board(w);
+        if over && !big {
+            if look::button_w(ui, &tx.t("inlay.fitBoard"), Tone::Primary, true, 0.0).clicked() {
+                w.set.f_place = "center".into();
+            }
+        }
+        small(ui, &tx.t("inlay.placeInfo"));
     });
     look::card(ui, "", |ui| {
         head(ui, &tx.t("inlay.set"), "");
@@ -343,11 +396,12 @@ fn left_female(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
     });
     look::card(ui, "", |ui| {
         head(ui, &tx.t("inlay.tools"), "");
-        if let Some(id) = bit_row(ui, "inlay-c", &tx.t("inlay.clearBit"), tools, &w.set.clear_tool, calc::is_flat, &tx.t("inlay.noBit"), &tx.t("inlay.p.fClear")) {
+        if let Some(id) = bit_row(ui, "inlay-c", &tx.t("inlay.clearBit"), tools, &w.set.clear_tool, &calc::is_flat, &tx.t("inlay.noBit"), &tx.t("inlay.p.fClear")) {
             w.set.clear_tool = id;
         }
+        second_bit(ui, "inlay-c2", tx, tools, &w.set.clear_tool, &mut w.set.clear_tool2);
         ui.add_space(6.0);
-        if let Some(id) = bit_row(ui, "inlay-v", &tx.t("inlay.vBit"), tools, &w.set.v_tool, calc::is_v, &tx.t("inlay.noV"), &tx.t("inlay.p.fV")) {
+        if let Some(id) = bit_row(ui, "inlay-v", &tx.t("inlay.vBit"), tools, &w.set.v_tool, &calc::is_v, &tx.t("inlay.noV"), &tx.t("inlay.p.fV")) {
             w.set.v_tool = id;
         }
     });
@@ -363,6 +417,14 @@ fn left_female(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
             small(ui, &tx.t("inlay.originZ"));
         }
     });
+}
+
+/// (the artwork hangs over the edge of the female board, it is larger than the board)
+fn off_board(w: &Wiz) -> (bool, bool) {
+    let (s, a) = (&w.set, &w.art);
+    let big = a.size[0] > s.fw + 0.01 || a.size[1] > s.fh + 0.01;
+    let (x, y) = (a.min[0] - s.fx, a.min[1] - s.fy);
+    (big || x < -0.01 || y < -0.01 || x + a.size[0] > s.fw + 0.01 || y + a.size[1] > s.fh + 0.01, big)
 }
 
 fn left_male(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
@@ -413,17 +475,19 @@ fn left_male(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
         head(ui, &tx.t("inlay.tools"), "");
         if switch(ui, &mut w.set.same_clear, &tx.t("inlay.sameClear")) && !w.set.same_clear {
             w.set.m_clear_tool = w.set.clear_tool.clone();
+            w.set.m_clear_tool2 = w.set.clear_tool2.clone();
         }
         if !w.set.same_clear {
-            if let Some(id) = bit_row(ui, "inlay-mc", &tx.t("inlay.clearBit"), tools, &w.set.m_clear_tool, calc::is_flat, &tx.t("inlay.noBit"), &tx.t("inlay.p.mClear")) {
+            if let Some(id) = bit_row(ui, "inlay-mc", &tx.t("inlay.clearBit"), tools, &w.set.m_clear_tool, &calc::is_flat, &tx.t("inlay.noBit"), &tx.t("inlay.p.mClear")) {
                 w.set.m_clear_tool = id;
             }
+            second_bit(ui, "inlay-mc2", tx, tools, &w.set.m_clear_tool, &mut w.set.m_clear_tool2);
         }
         if switch(ui, &mut w.set.same_v, &tx.t("inlay.sameV")) && !w.set.same_v {
             w.set.m_v_tool = w.set.v_tool.clone();
         }
         if !w.set.same_v {
-            if let Some(id) = bit_row(ui, "inlay-mv", &tx.t("inlay.vBit"), tools, &w.set.m_v_tool, calc::is_v, &tx.t("inlay.noV"), &tx.t("inlay.p.mV")) {
+            if let Some(id) = bit_row(ui, "inlay-mv", &tx.t("inlay.vBit"), tools, &w.set.m_v_tool, &calc::is_v, &tx.t("inlay.noV"), &tx.t("inlay.p.mV")) {
                 w.set.m_v_tool = id;
             }
         }
@@ -449,8 +513,16 @@ fn right_side(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, angle: f64, bed_name: 
                 }
             });
         });
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), top_h), Sense::hover());
-        draw::top_view(ui, r, &w.art, &w.set, w.view, &mut w.pics, tx);
+        let drag = w.step == 0 && w.view == View::Female;
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), top_h), if drag { Sense::drag() } else { Sense::hover() });
+        let k = f64::from(draw::top_view(ui, r, &w.art, &w.set, w.view, &mut w.pics, tx));
+        if drag && k > 0.0 {
+            let held = resp.dragged();
+            let resp = resp.on_hover_cursor(if held { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            if resp.dragged() && resp.drag_delta() != egui::Vec2::ZERO {
+                w.drag(resp.drag_delta(), k);
+            }
+        }
         ui.horizontal(|ui| {
             match w.view {
                 View::Female => draw::legend(ui, &[(sim::FEMALE, tx.t("inlay.stock")), (draw::deep(sim::FEMALE), tx.t("inlay.pocket"))]),
@@ -481,7 +553,7 @@ fn right_side(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, angle: f64, bed_name: 
 }
 
 /// step 3: pictures of the milled pieces, true cross-section, result of the test fit
-fn review(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts) {
+fn review(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             title(ui, &tx.t("inlay.rTitle"));
@@ -550,6 +622,28 @@ fn review(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts) {
     } else {
         look::box_note(ui, look::Note::Danger, &say(tx, "inlay.noFit", &[("o", fit.overlap), ("x", fit.worst[0]), ("y", fit.worst[1])], 0));
     }
+    // how much of the work the end mill does
+    let pct = |v: f64| if v > 0.995 { 100.0 } else { (v * 100.0).floor().min(99.0) };
+    let parts: Vec<String> = [("inlay.clF", fit.cleared[0]), ("inlay.clM", fit.cleared[1])].iter().filter_map(|(k, v)| v.map(|v| tx.tv(k, &[("p", pct(v).to_string())]))).collect();
+    if !parts.is_empty() {
+        ui.add_space(6.0);
+        look::box_note(ui, look::Note::Ok, &format!("{} {}", parts.join(" "), tx.t("inlay.clRest")));
+    }
+    if let Some((id, [f, m])) = &fit.better {
+        if let Some(i) = tools.iter().position(|t| id_of(t) == id) {
+            ui.add_space(6.0);
+            let p = |v: &Option<f64>| v.map_or("–".to_string(), |v| pct(v).to_string());
+            look::box_note(ui, look::Note::Warn, &tx.tv("inlay.better", &[("tool", rpanel::tool_label(tools, i)), ("f", p(f)), ("m", p(m))]));
+            ui.add_space(4.0);
+            if look::button_w(ui, &tx.t("inlay.useBit2"), Tone::Plain, true, 0.0).clicked() {
+                let s = &mut w.set;
+                s.clear_tool2 = id.clone();
+                if !s.same_clear {
+                    s.m_clear_tool2 = id.clone();
+                }
+            }
+        }
+    }
     for (k, list) in [("inlay.f", &fit.female.warnings), ("inlay.m", &fit.male.warnings)] {
         for t in list {
             ui.add_space(6.0);
@@ -576,6 +670,7 @@ impl App {
         // the board of the last inlay says nothing about this bed
         (set.fx, set.fy, set.fw, set.fh) = (0.0, 0.0, self.project.bed[0], self.project.bed[1]);
         set.place = "center".into();
+        set.f_place = "center".into();
         take_board(&mut set, &st, female, self.project.bed);
         let mut w = Wiz::new(set, female, ids_of(self.project.shapes(), &sel));
         w.name = sel.iter().find_map(|&i| self.project.shapes()[i].get("name")?.as_str().map(String::from)).filter(|n| !n.is_empty()).unwrap_or_default();
@@ -660,7 +755,7 @@ impl App {
         let tools = self.rp_tools();
         let female = link.map_or(self.project.active, |l| l.female);
         let src = src.unwrap_or_else(|| link.map(|l| calc::numbers(&self.project, l.female, &l.id, "f")).unwrap_or_default());
-        let art = Art::read(&src.iter().filter_map(|&i| self.project.beds[female].get(i)).collect::<Vec<_>>());
+        let art = Art::read(&src.iter().filter_map(|&i| self.project.beds[female].get(i)).collect::<Vec<_>>()).placed(set);
         let bad = calc::check_female(set, &art, &tools, self.project.bed).into_iter().chain(calc::check_male(set, &art, &tools, self.project.bed)).find(|n| n.level == Level::Error);
         if let Some(n) = bad {
             let why = note_text(&self.tx, &n);
@@ -803,7 +898,7 @@ impl App {
                     egui::ScrollArea::vertical().id_salt("inlay-r").auto_shrink([false, false]).show(ui, |ui| {
                         ui.set_width(ui.available_width() - 12.0);
                         if !bad {
-                            review(ui, w, tx);
+                            review(ui, w, tx, &tools);
                         }
                     });
                     return;
@@ -943,7 +1038,7 @@ impl App {
     fn inlay_preset(&mut self, w: &mut Wiz, id: &str, own: &[(String, Set)], tools: &[Value]) {
         let s = &mut w.set;
         if let Some((_, p)) = id.strip_prefix("own:").and_then(|n| own.iter().find(|p| p.0 == n)) {
-            *s = Set { fw: s.fw, fh: s.fh, ft: s.ft, fx: s.fx, fy: s.fy, mw: s.mw, mh: s.mh, mt: s.mt, ..p.clone() };
+            *s = Set { fw: s.fw, fh: s.fh, ft: s.ft, fx: s.fx, fy: s.fy, f_place: s.f_place.clone(), f_off: s.f_off, mw: s.mw, mh: s.mh, mt: s.mt, ..p.clone() };
         } else if let Some((_, a, v)) = BUILT_IN.iter().find(|b| b.0 == id) {
             let Some(bit) = pick_v(tools, *a, true, v[0]) else {
                 self.log(self.tx.tv("inlay.preNoBit", &[("a", libdata::fmt(*a))]));
@@ -1049,9 +1144,9 @@ fn path_rows(p: &crate::project::Project, l: &Link, tools: &[Value], male: bool)
     let bit = |s: Option<&Value>, k: &str| s.and_then(|s| tools.iter().position(|t| id_of(t) == libdata::text(s, k) && !id_of(t).is_empty())).map(|i| rpanel::tool_label(tools, i)).unwrap_or_default();
     let row = |key, parts, tool: String| Row { key, parts, on: !tool.is_empty(), tool };
     if !male {
-        return vec![row("inlay.p.fClear", "f", bit(first("f"), "vClearToolId")), row("inlay.p.fV", "f", bit(first("f"), "toolId"))];
+        return vec![row("inlay.p.fClear", "f", bit(first("f"), "vClearToolId")), row("inlay.p.fClear2", "f", bit(first("f"), "vClearToolId2")), row("inlay.p.fV", "f", bit(first("f"), "toolId"))];
     }
-    vec![row("inlay.p.mClear", "mb", bit(first("b"), "vClearToolId")), row("inlay.p.mV", "mb", bit(first("m"), "toolId")), row("inlay.p.mCut", "c", bit(first("c"), "toolId"))]
+    vec![row("inlay.p.mClear", "mb", bit(first("b"), "vClearToolId")), row("inlay.p.mClear2", "mb", bit(first("b"), "vClearToolId2")), row("inlay.p.mV", "mb", bit(first("m"), "toolId")), row("inlay.p.mCut", "c", bit(first("c"), "toolId"))]
 }
 
 fn presets(st: &Settings) -> Vec<(String, Set)> {

@@ -14,7 +14,7 @@
 
 use crate::gcodesim::{hypot2, mn, mx};
 use crate::jsmath;
-use crate::polyoffset::{offset_polygon, point_in_poly, polygon_area, P};
+use crate::polyoffset::{offset_hollows, offset_polygon, point_in_poly, polygon_area, P};
 
 /// helix: schraubenförmig um (x, y) mit Radius r eintauchen statt senkrecht (nur „Adaptiv“)
 #[derive(Clone, Debug)]
@@ -137,6 +137,8 @@ fn clip(pts: &[P], closed: bool, edges: &[Edge], keep: &dyn Fn(P) -> bool) -> Ve
 pub(crate) struct Zone {
     pub(crate) wall: Vec<Vec<P>>,
     pub(crate) isl: Vec<Vec<P>>,
+    /// hollows inside the edge of an island (its number in `isl`) that the cutter fits into from above only
+    pub(crate) hollows: Vec<(usize, Vec<P>)>,
 }
 
 impl Zone {
@@ -145,18 +147,22 @@ impl Zone {
     }
     /// in einer Insel? `skip` = diese Insel nicht mitzählen
     fn in_isl(&self, p: P, skip: Option<usize>) -> bool {
-        self.isl.iter().enumerate().any(|(k, i)| Some(k) != skip && point_in_poly(p[0], p[1], i))
+        self.isl.iter().enumerate().any(|(k, i)| Some(k) != skip && point_in_poly(p[0], p[1], i) && !self.hollows.iter().any(|(o, h)| *o == k && point_in_poly(p[0], p[1], h)))
     }
     /// Wand ohne die Stücke in Inseln, dann die Inseln ohne Stücke außerhalb der Wand
     pub(crate) fn finish(&self) -> Vec<PocketPath> {
         let mut out = Vec::new();
-        let isl_edges = edges_of(&self.isl);
+        let isl_edges = edges_of(self.isl.iter().chain(self.hollows.iter().map(|h| &h.1)));
         for w in &self.wall {
             out.extend(clip(w, true, &isl_edges, &|p| !self.in_isl(p, None)));
         }
         for (k, i) in self.isl.iter().enumerate() {
-            let edges = edges_of(self.wall.iter().chain(self.isl.iter().enumerate().filter(|(o, _)| *o != k).map(|(_, l)| l)));
+            let edges = edges_of(self.wall.iter().chain(self.isl.iter().enumerate().filter(|(o, _)| *o != k).map(|(_, l)| l)).chain(self.hollows.iter().map(|h| &h.1)));
             out.extend(clip(i, true, &edges, &|p| self.in_wall(p) && !self.in_isl(p, Some(k))));
+        }
+        for (k, h) in &self.hollows {
+            let edges = edges_of(self.wall.iter().chain(self.isl.iter().enumerate().filter(|(o, _)| o != k).map(|(_, l)| l)).chain(self.hollows.iter().filter(|o| o.0 != *k).map(|o| &o.1)));
+            out.extend(clip(h, true, &edges, &|p| self.in_wall(p) && !self.in_isl(p, Some(*k))));
         }
         out
     }
@@ -166,7 +172,22 @@ pub(crate) fn zone(outer: &[P], islands: &[Vec<P>], r: f64, dir: &str) -> Zone {
     Zone {
         wall: offset_polygon(outer, -r, 0.01).into_iter().map(|l| orient_loop(l, true, dir)).collect(),
         isl: islands.iter().flat_map(|i| offset_polygon(i, r, 0.01)).map(|l| orient_loop(l, false, dir)).collect(),
+        hollows: vec![],
     }
+}
+/// The same with the hollows of the islands: everything the cutter fits into, also where it has to go in from above
+pub(crate) fn zone_all(outer: &[P], islands: &[Vec<P>], r: f64, dir: &str) -> Zone {
+    let mut z = zone(outer, islands, r, dir);
+    for i in islands {
+        for h in offset_hollows(i, r, 0.01) {
+            if let Some(k) = z.isl.iter().position(|l| point_in_poly(h[0][0], h[0][1], l)) {
+                // the outline of this very island: another one may lie around it as well
+                let k = z.isl.iter().enumerate().skip(k).filter(|(_, l)| point_in_poly(h[0][0], h[0][1], l)).find(|(_, l)| i.iter().all(|p| point_in_poly(p[0], p[1], l))).map_or(k, |x| x.0);
+                z.hollows.push((k, orient_loop(h, true, dir)));
+            }
+        }
+    }
+    z
 }
 
 /// Nur die Wand-Bahnen (Wand + Inseln, Fräsermittelpunkt im Abstand r) – für den Schlichtgang
@@ -178,11 +199,15 @@ pub fn pocket_wall_paths(outer: &[P], islands: &[Vec<P>], r: f64, dir: &str) -> 
 /// `strategy`: "linear" | "spiral" | "adaptive". Antwort: Bahnen in Fräs-Reihenfolge; true = Werkzeug passt nicht hinein
 pub fn pocket_paths(outer: &[P], islands: &[Vec<P>], r: f64, step: f64, strategy: &str, dir: &str) -> (Vec<PocketPath>, bool) {
     // Wand: Fräser innen; Insel: Fräser außen herum. Ohne Vorgabe bleibt alles, wie es ist
-    let z = zone(outer, islands, r, dir);
+    paths_in(&zone(outer, islands, r, dir), outer, islands, r, step, strategy, dir, f64::INFINITY)
+}
+/// `pocket_paths` for a zone that is known already. `far`: rings ("spiral") only up to this distance from the walls
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paths_in(z: &Zone, outer: &[P], islands: &[Vec<P>], r: f64, step: f64, strategy: &str, dir: &str, far: f64) -> (Vec<PocketPath>, bool) {
     if z.wall.is_empty() {
         return (vec![], true);
     }
-    let edges = edges_of(z.wall.iter().chain(z.isl.iter()));
+    let edges = edges_of(z.wall.iter().chain(z.isl.iter()).chain(z.hollows.iter().map(|h| &h.1)));
     let allowed = |p: P| z.in_wall(p) && !z.in_isl(p, None);
     let finish = z.finish();
 
@@ -194,12 +219,20 @@ pub fn pocket_paths(outer: &[P], islands: &[Vec<P>], r: f64, step: f64, strategy
         let mut levels: Vec<Vec<PocketPath>> = Vec::new();
         for k in 1..2000 {
             let d = r + k as f64 * step;
+            if d > far {
+                break;
+            }
             let mut kept = Vec::new();
             for g in offset_polygon(outer, -d, 0.01).into_iter().map(|l| orient_loop(l, true, dir)) {
                 kept.extend(clip(&g, true, &edges, &allowed));
             }
             for g in islands.iter().flat_map(|i| offset_polygon(i, d, 0.01)).map(|l| orient_loop(l, false, dir)) {
                 kept.extend(clip(&g, true, &edges, &allowed));
+            }
+            if !z.hollows.is_empty() {
+                for g in islands.iter().flat_map(|i| offset_hollows(i, d, 0.01)).map(|l| orient_loop(l, true, dir)) {
+                    kept.extend(clip(&g, true, &edges, &allowed));
+                }
             }
             if kept.is_empty() {
                 break;
@@ -542,7 +575,7 @@ pub fn adaptive_paths(outer: &[P], islands: &[Vec<P>], r: f64, wall: &[Vec<P>], 
         if w.is_empty() {
             break;
         }
-        let z = Zone { wall: w, isl: islands.iter().flat_map(|i| offset_polygon(i, d, 0.01)).collect() };
+        let z = Zone { wall: w, isl: islands.iter().flat_map(|i| offset_polygon(i, d, 0.01)).collect(), hollows: vec![] };
         let kept = z.finish();
         if kept.is_empty() {
             break;

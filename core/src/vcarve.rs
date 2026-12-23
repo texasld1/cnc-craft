@@ -36,6 +36,8 @@ pub(crate) struct Reach {
     grid: Grid,
     seen: std::cell::RefCell<(Vec<u32>, u32, Vec<usize>)>,
     r: f64,
+    /// places that are free anyway (inside the zone, far from its edges)
+    free: Option<Box<dyn Fn(P) -> bool>>,
 }
 
 impl Reach {
@@ -49,9 +51,23 @@ impl Reach {
             }
         }
         let n = segs.len();
-        Reach { grid: Grid::new(segs, mx(1.0, r)), seen: std::cell::RefCell::new((vec![0; n], 0, Vec::new())), r }
+        Reach { grid: Grid::new(segs, mx(1.0, r)), seen: std::cell::RefCell::new((vec![0; n], 0, Vec::new())), r, free: None }
+    }
+    pub(crate) fn with_free(mut self, free: Box<dyn Fn(P) -> bool>) -> Reach {
+        self.free = Some(free);
+        self
+    }
+    /// nothing was cleared at all
+    pub(crate) fn is_empty(&self) -> bool {
+        self.grid.segs.is_empty()
     }
     fn cleared(&self, p: P) -> bool {
+        if self.free.as_ref().is_some_and(|f| f(p)) {
+            return true;
+        }
+        if self.r < 0.0 {
+            return false;
+        }
         let mut st = self.seen.borrow_mut();
         let (seen, tag, near) = &mut *st;
         *tag += 1;

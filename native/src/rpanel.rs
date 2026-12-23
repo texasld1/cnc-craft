@@ -633,6 +633,10 @@ pub fn path_mode(shapes: &mut Vec<Value>, sel: &mut BTreeSet<usize>, seed: &mut 
             if m == "vcarve" {
                 del(s, "vStart");
             }
+            // no longer the pocket that the wizard made
+            if libdata::text(s, "vArea") == "fit" {
+                del(s, "vArea");
+            }
         }
     }
     if mode == "drill" {
@@ -1055,6 +1059,28 @@ impl App {
             }
             clear_pick = row(ui, &self.tx.t("tool.vClear"), &self.tx.t("tool.vClearTip"), |ui| combo(ui, "vclear", cv, &copts, 140.0, true));
         }
+        // a second, smaller one after it: only when there is a first one
+        let mut clear_pick2 = None;
+        if clear_value.as_deref().is_some_and(|v| !v.is_empty() && v != MIXED) {
+            let first = clear_value.clone().unwrap_or_default();
+            let ids: BTreeSet<Option<usize>> = self.rp_selected().iter().map(|s| pos(s.get("vClearToolId2"))).collect();
+            let mut copts = vec![(String::new(), self.tx.t("tool.restNone"))];
+            let cv = if ids.len() > 1 {
+                copts.insert(0, (MIXED.to_string(), self.tx.t("tool.mixed")));
+                MIXED.to_string()
+            } else {
+                ids.into_iter().next().flatten().map(|i| libdata::id_of(&tools[i]).to_string()).unwrap_or_default()
+            };
+            for i in 0..tools.len() {
+                let id = libdata::id_of(&tools[i]);
+                if id == cv || crate::inlaycalc::smaller(&tools, &first).any(|t| libdata::id_of(t) == id) {
+                    copts.push((id.to_string(), tool_label(&tools, i)));
+                }
+            }
+            if copts.len() > 1 {
+                clear_pick2 = row(ui, &self.tx.t("tool.vClear2"), &self.tx.t("tool.vClear2Tip"), |ui| combo(ui, "vclear2", &cv, &copts, 140.0, true));
+            }
+        }
         let scope = if n_sel > 0 { self.tx.tv("tool.scopeSelection", &[("n", n_sel.to_string())]) } else { self.tx.t("tool.scopeDefault") };
         ui.add(egui::Label::new(RichText::new(scope).font(theme::font(9.2, W::Regular)).color(MUTED)).wrap());
         // „Werkzeuge zuweisen“: Fenster in opspanel.rs
@@ -1079,6 +1105,10 @@ impl App {
         if let Some(v) = clear_pick.filter(|v| v != MIXED) {
             let id = (!v.is_empty()).then_some(v.as_str());
             self.rp_change(|shapes, sel, _| set_id(shapes, sel, "vClearToolId", id));
+        }
+        if let Some(v) = clear_pick2.filter(|v| v != MIXED) {
+            let id = (!v.is_empty()).then_some(v.as_str());
+            self.rp_change(|shapes, sel, _| set_id(shapes, sel, "vClearToolId2", id));
         }
     }
 
