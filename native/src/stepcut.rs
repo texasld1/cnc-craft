@@ -178,7 +178,7 @@ fn same<T: PartialEq>(mut l: impl Iterator<Item = T>) -> Option<T> {
 fn passes_text(tx: &Texts, p: &[f64]) -> String {
     let f = |z: &f64| crate::unitfld::to_field(&crate::jsmath::js_num((z.abs() * 1000.0).round() / 1000.0));
     let list = if p.len() > 7 { format!("{} · … · {}", p[..5].iter().map(f).collect::<Vec<_>>().join(" · "), f(&p[p.len() - 1])) } else { p.iter().map(f).collect::<Vec<_>>().join(" · ") };
-    tx.tv("nat.step.passes", &[("n", p.len().to_string()), ("list", format!("{list} {}", crate::unitfld::Kind::Mm.name(crate::unitfld::inch())))])
+    tx.tv(if p.len() == 1 { "nat.step.pass1" } else { "nat.step.passes" }, &[("n", p.len().to_string()), ("list", format!("{list} {}", crate::unitfld::Kind::Mm.name(crate::unitfld::inch())))])
 }
 
 /// Die Zeilen unter der Frästiefe; gibt die Änderungen zurück
@@ -209,6 +209,10 @@ pub fn rows(ui: &mut egui::Ui, tx: &Texts, b: &mut Bufs, sel: &[&Value], lib: &L
                 ui.add(egui::Label::new(RichText::new(passes_text(tx, &crate::millgcode::passes_by(d, l[l.len() - 1], &l))).font(theme::font(9.2, W::Regular)).color(theme::MUTED)).wrap());
             }
         }
+    }
+    // a V-carve that an end mill clears first: whose value it is
+    if !downs.is_empty() && sel.iter().any(|s| lib.v_clear(s).is_some()) {
+        ui.add(egui::Label::new(RichText::new(tx.t("nat.step.vOnly")).font(theme::font(9.2, W::Regular)).color(theme::MUTED)).wrap());
     }
     let overs: Vec<_> = sel.iter().filter(|s| has_over(s)).map(|s| of(s)).collect();
     if !overs.is_empty() {

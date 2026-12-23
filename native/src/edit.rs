@@ -157,7 +157,26 @@ impl Editor {
         self.record(p, before);
     }
 
+    /// Parts of an inlay stay as they are, except for a whole piece that is moved (inlaylock.rs). `before` = this bed before
+    fn hold_inlay(&mut self, p: &mut Project, bed: usize, before: &[Value], all: &std::collections::HashSet<String>) {
+        if all.is_empty() || p.beds[bed] == before {
+            return;
+        }
+        let n = crate::inlaylock::hold(before, &mut p.beds[bed], all);
+        if n > 0 {
+            self.notes.push(crate::inlaylock::note(n));
+        }
+    }
+
     fn record(&mut self, p: &mut Project, before: Vec<Value>) {
+        if before.iter().any(crate::inlaylock::part) {
+            let all = crate::inlaylock::whole(before.iter().chain(p.beds.iter().enumerate().filter(|b| b.0 != p.active).flat_map(|b| b.1)));
+            self.hold_inlay(p, p.active, &before, &all);
+        }
+        self.record_now(p, before);
+    }
+
+    fn record_now(&mut self, p: &mut Project, before: Vec<Value>) {
         if p.shapes() == before.as_slice() {
             return;
         }
@@ -181,6 +200,14 @@ impl Editor {
     /// Eine Änderung über mehrere Betten als EIN Schritt (`before` = alle Betten vorher; neu angelegte Betten waren leer).
     /// Rückgängig nimmt die anderen Betten mit, wenn sie seitdem gleich blieben (move_tagged in src-ui/bedst.rs).
     pub fn record_beds(&mut self, p: &mut Project, before: Vec<Vec<Value>>) {
+        let all = crate::inlaylock::whole(before.iter().flatten());
+        for (k, was) in before.iter().enumerate().take(p.beds.len()) {
+            self.hold_inlay(p, k, was, &all);
+        }
+        self.record_free(p, before);
+    }
+    /// `record_beds` for the inlay wizard itself: may change the parts of an inlay
+    pub fn record_free(&mut self, p: &mut Project, before: Vec<Vec<Value>>) {
         for i in 0..p.beds.len() {
             self.release_formulas(p, i);
         }
@@ -194,7 +221,7 @@ impl Editor {
         }
         let others: Vec<(usize, Vec<Value>, Vec<Value>)> = (0..p.beds.len()).filter(|&k| k != active && p.beds[k] != was(k)).map(|k| (k, was(k), p.beds[k].clone())).collect();
         if others.is_empty() {
-            self.record(p, was(active));
+            self.record_now(p, was(active));
             return;
         }
         let here = was(active);

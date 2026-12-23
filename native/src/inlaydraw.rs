@@ -299,6 +299,32 @@ pub fn milled(ui: &egui::Ui, resp: &egui::Response, f: &Fit, show: Show, paths: 
     let px = (q.width() * ui.ctx().pixels_per_point()).clamp(16.0, 1600.0) as u32;
     let t = pics.milled.entry((show as u8, paths, px)).or_insert_with(|| ui.ctx().load_texture("inlay-milled", sim::picture(f, show, b, px as usize, paths), TextureOptions::LINEAR));
     p.image(t.id(), q, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    let on_screen = |x: f32, y: f32| pos2(q.min.x + (x - b[0] as f32) * k, q.max.y - (y - b[1] as f32) * k);
+    let piece = match show {
+        Show::Male => &f.male,
+        _ => &f.female,
+    };
+    if paths && show != Show::Joined && piece.paths.len() <= 200_000 {
+        let mut arrows = crate::pathui::Arrows::new();
+        // the picture is small: few and small signs
+        let mut near = std::collections::HashSet::new();
+        let mut last: Option<([f32; 4], u8)> = None;
+        let mut starts: std::collections::BTreeMap<(i32, i32), Pos2> = Default::default();
+        for &(l, bit) in &piece.paths {
+            if last.is_none_or(|x| x.1 != bit || (x.0[2] - l[0]).abs() + (x.0[3] - l[1]).abs() > 0.01) {
+                arrows.lift();
+                let at = on_screen(l[0], l[1]);
+                starts.entry(((at.x / 26.0) as i32, (at.y / 26.0) as i32)).or_insert(at);
+            }
+            last = Some((l, bit));
+            arrows.line(on_screen(l[0], l[1]), on_screen(l[2], l[3]), q, |at, d| {
+                if near.insert(((at.x / 44.0) as i32, (at.y / 30.0) as i32)) {
+                    crate::pathui::arrow_k(&p, at, d, crate::rpanel::tool_color(usize::from(bit)), 0.8);
+                }
+            });
+        }
+        starts.into_values().for_each(|at| crate::pathui::start_size(&p, at, 5.0));
+    }
     if let Some(l) = cut {
         cut_line(&p, l, |v| pos2(q.min.x + (v[0] - b[0]) as f32 * k, q.max.y - (v[1] - b[1]) as f32 * k));
     }

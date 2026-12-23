@@ -292,6 +292,8 @@ mod layercuts;
 mod magazine;
 #[path = "../../core/src/dragknife.rs"]
 mod dragknife;
+#[path = "../../core/src/approach.rs"]
+mod approach;
 #[path = "../../core/src/millgcode.rs"]
 #[allow(dead_code)]
 mod millgcode;
@@ -997,6 +999,9 @@ mod evenspace;
 mod textfill;
 mod warp;
 mod warpwin;
+mod pathlist;
+mod toolsave;
+mod pathui;
 mod patterns;
 mod livevars;
 mod toolorder;
@@ -1028,8 +1033,11 @@ mod a11b;
 mod genedit;
 mod inlay;
 mod inlaycalc;
+mod inlaycut;
+mod inlaylock;
 mod inlaydraw;
 mod inlaysim;
+mod inlayui;
 mod opspanel;
 mod stockview;
 mod tabtool;
@@ -1414,6 +1422,7 @@ impl App {
 
     /// Zeichnung neu an die Grafikkarte
     fn refresh(&mut self, fit: bool) {
+        crate::pathui::touch();
         // Farbe je Maschinen-Art: Laser-Ebene, Drehbank oder Fräs-Art (linelook.rs)
         let look = self.line_look();
         let (segs, boxes) = self.project.segments(&look);

@@ -600,7 +600,11 @@ pub struct Cut {
     pub step_z: f64,
     pub plunge_feed: f64,
     /// Name des Profils, schon ohne Umlaute
+    #[serde(default)]
     pub label: String,
+    /// steps down one after the other (mm), the last one repeats; empty = always `step_z`. Only for clearing (`Shape::clear_cut`)
+    #[serde(default)]
+    pub list: Vec<f64>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -641,6 +645,23 @@ pub struct Shape {
     /// after every pass on the final size the same path once more in the other direction (made from `mill_dir` "both")
     #[serde(skip)]
     pub mill_back: bool,
+    /// "both" only at the full depth, the passes before run one way
+    #[serde(default)]
+    pub mill_back_last: bool,
+    /// steps that are switched off for now (toolpath list): "main" | "clear1" | "clear2" | "rest"
+    #[serde(default)]
+    pub off: Vec<String>,
+    /// name given to the toolpath, only ASCII; empty = none
+    #[serde(default)]
+    pub label: String,
+    /// own values of the end mills that clear a V-carve first (`v_clear_tool`, `v_clear_tool2`); None = those of the bit
+    #[serde(default)]
+    pub clear_cut: Option<Cut>,
+    #[serde(default)]
+    pub clear_cut2: Option<Cut>,
+    /// a clearing bit was chosen that leaves no flat floor: its name
+    #[serde(default)]
+    pub clear_bad: Option<String>,
     #[serde(default)]
     pub cut: Option<Cut>,
     #[serde(default)]
@@ -861,6 +882,18 @@ pub struct Job {
     /// Reihenfolge der Werkzeuge von Hand (Nummern in `tools`, null = „Standard“); leer = wie immer
     #[serde(default)]
     pub tool_order: Vec<Option<usize>>,
+    /// order of the shapes by hand within one bit (toolpath list): ids; shapes that are not named come afterwards
+    #[serde(default)]
+    pub path_order: Vec<String>,
+    /// height for moves above the wood in mm; None = as always (`SAFE_Z`)
+    #[serde(default)]
+    pub safe_z: Option<f64>,
+    /// come down fast to just above the wood or the last depth, and only then plunge (approach.rs)
+    #[serde(default)]
+    pub fast_down: bool,
+    /// a comment line in front of every shape and step, for the toolpath list; steps switched off are milled too then
+    #[serde(default)]
+    pub marks: bool,
 }
 
 /// Was für „Standard“ (kein Werkzeug in der Bibliothek, 12000 U/min) gilt – sonst steht es beim Werkzeug
@@ -963,6 +996,8 @@ struct Gen<'a> {
     both_ways: bool,
     /// at the end of a pass the same path back, at the same depth (Shape::mill_back). Off while an allowance is left standing
     back: bool,
+    /// only at the full depth (Shape::mill_back_last)
+    back_last: bool,
     /// Schleppmesser: wohin die Schneide gerade zeigt
     blade: P,
 }
@@ -1185,10 +1220,10 @@ fn reversed_keep_first(l: &[P]) -> Vec<P> {
 }
 
 /// Direction "both": conventional first, then back along the same path as climb. Where no path of its own runs along a wall (drilling,
-/// facing, thread, carving) it means nothing
+/// facing, thread, the V-bit itself) it means nothing; for a V-carve it counts for the end mills that clear the floor
 fn there_and_back(mut s: Shape) -> Shape {
     if s.mill_dir == "both" {
-        s.mill_back = matches!(s.mode.as_str(), "outside" | "inside" | "on-line" | "pocket" | "chamfer" | "roundover");
+        s.mill_back = matches!(s.mode.as_str(), "outside" | "inside" | "on-line" | "pocket" | "chamfer" | "roundover") || s.clears_first();
         s.mill_dir = if s.mill_back { "conventional".into() } else { String::new() };
     }
     s
@@ -1368,6 +1403,9 @@ impl Gen<'_> {
             let comment = self.c("gc.toolLoad", &[("i", (gi + 1).to_string()), ("name", tool_name.clone()), ("d", to_fixed(dia, 1))]);
             let line = format!("{prefix}{comment}\n");
             self.push(&line);
+        }
+        if job.marks {
+            self.push("(@path)\n");
         }
         let line = format!("\n{}\n", self.c("gc.tool", &[("name", tool_name), ("d", to_fixed(dia, 1))]));
         self.push(&line);
@@ -1560,21 +1598,30 @@ impl Gen<'_> {
                 self.g1(*p);
             }
             self.g1(pts[0]);
-            self.go_back(pts, true);
+            self.go_back(pts, true, z);
             self.lead_end(plan);
         }
         self.safe();
     }
 
     /// The path just milled once more in the other direction, at the same depth; afterwards the bit is at its start
-    fn go_back(&mut self, pts: &[P], closed: bool) {
-        if !self.back || pts.len() < 2 {
+    fn go_back(&mut self, pts: &[P], closed: bool, z: f64) {
+        if !self.back_at(z) || pts.len() < 2 {
             return;
         }
         // closed: the bit already is at the first point; open: at the last one
         for p in pts[..if closed { pts.len() } else { pts.len() - 1 }].iter().rev() {
             self.g1(*p);
         }
+    }
+
+    /// Does the pass at this depth run back too?
+    fn back_at(&self, z: f64) -> bool {
+        self.back && (!self.back_last || self.passes.last().is_none_or(|l| z <= l + 1e-6))
+    }
+    /// every pass ends where it began
+    fn back_always(&self) -> bool {
+        self.back && !self.back_last
     }
 
     fn plunge_straight(&mut self, z: f64) {
@@ -1595,7 +1642,7 @@ impl Gen<'_> {
         let both = self.both_ways && !closed && !self.back;
         let back: Vec<P> = if both { pts.iter().rev().copied().collect() } else { vec![] };
         for (i, &z) in passes.iter().enumerate() {
-            if !closed && i > 0 && !both && !self.back {
+            if !closed && i > 0 && !both && !self.back_always() {
                 self.safe();
                 self.g0(start);
             }
@@ -1607,7 +1654,7 @@ impl Gen<'_> {
             if closed {
                 self.g1(start);
             }
-            self.go_back(pts, closed);
+            self.go_back(pts, closed, z);
         }
         self.safe();
     }
@@ -1681,7 +1728,7 @@ impl Gen<'_> {
                 let mut up = false;
                 let n = seq.len() - 1;
                 // there, and with `back` the same way back, over the tabs at the same height
-                for (j, to) in (1..=n).map(|j| (j, j)).chain((1..=n).rev().map(|j| (j, j - 1)).take(if self.back { n } else { 0 })) {
+                for (j, to) in (1..=n).map(|j| (j, j)).chain((1..=n).rev().map(|j| (j, j - 1)).take(if self.back_at(z) { n } else { 0 })) {
                     let want = z < z_tab - 1e-6 && in_tab((seq[j - 1].1 + seq[j].1) / 2.0);
                     if want && !up {
                         let line = format!("G1 Z{} {}\n", f3(z_tab), self.c("gc.tab", &[]));
@@ -1852,11 +1899,12 @@ impl Gen<'_> {
             };
             let other = if cmd == "G3" { "G2" } else { "G3" };
             // the same circle in the other direction
-            let again = if self.back { format!("{other} X{} Y{} I0.000 J{}\n", f3(entry_x), f3(entry_y), f3(-radius_mm)) } else { String::new() };
+            let again_line = format!("{other} X{} Y{} I0.000 J{}\n", f3(entry_x), f3(entry_y), f3(-radius_mm));
             let full = |zz: Option<f64>| format!("{cmd} X{} Y{}{} I0.000 J{}\n", f3(entry_x), f3(entry_y), zz.map_or(String::new(), |v| format!(" Z{}", f3(v))), f3(-radius_mm));
             for (i, &z) in passes.iter().enumerate() {
                 let z_top = if i > 0 { passes[i - 1] } else { self.pass_top };
                 let drop = z_top - z;
+                let again = if self.back_at(z) { again_line.clone() } else { String::new() };
                 if let Some(pl) = &plan {
                     if !self.lead_begin(pl, z_top, z) {
                         self.plunge_straight(z);
@@ -2207,6 +2255,8 @@ impl Gen<'_> {
         let Some(tool) = self.tool.filter(|t| t.cone && t.angle > 0.0) else {
             return self.wn("gcw.vNeedsVbit");
         };
+        let job = self.job;
+        let finish = &job.shapes[list[0]];
         let (bounds, art): (Vec<usize>, Vec<usize>) = list.iter().partition(|&&k| self.job.shapes[k].v_area == "bound");
         let mut loops: Vec<Vec<P>> = art.iter().filter_map(|&k| closed_mm(&self.job.shapes[k])).collect();
         if loops.is_empty() {
@@ -2229,11 +2279,11 @@ impl Gen<'_> {
             let (feed, plunge, step) = (self.feed_xy, self.plunge, self.step_z);
             let back = |z: f64| feed * ((CLEAR - z) / mx(1.0, plunge) + (CLEAR - z) / 1000.0 + 0.005);
             let inner = VOptions { outside: false, ..o };
-            if let Some(mut c) = center_paths(&area, &inner, [0.0, 0.0], &|deepest| v_passes(deepest, step, 0.0), &back) {
+            if let Some(mut c) = center_paths(&area, &inner, [0.0, 0.0], &|deepest| v_passes(deepest, step, allow), &back) {
                 for p in &mut c.passes {
                     p.retain(|r| r.pts.first().is_some_and(|q| near.iter().any(|n| point_in_poly(q[0], q[1], n))));
                 }
-                return self.mill_center(&c, depth, 0.0, true);
+                return self.mill_center(&c, depth, allow, true, Some(finish));
             }
         }
         // plug without an end mill: the V-bit clears the whole area, which is a pocket with the artwork as islands
@@ -2246,8 +2296,8 @@ impl Gen<'_> {
             // so weit (mm) lohnt sich der Weg durch die eigene Rille statt Abheben, Hinfahren und wieder Eintauchen
             let (feed, plunge, step) = (self.feed_xy, self.plunge, self.step_z);
             let back = |z: f64| feed * ((CLEAR - z) / mx(1.0, plunge) + (CLEAR - z) / 1000.0 + 0.005);
-            if let Some(c) = center_paths(&loops, &o, [0.0, 0.0], &|deepest| v_passes(deepest, step, if plug { 0.0 } else { allow }), &back) {
-                return self.mill_center(&c, depth, if plug { 0.0 } else { allow }, plug || flat_limit.is_some());
+            if let Some(c) = center_paths(&loops, &o, [0.0, 0.0], &|deepest| v_passes(deepest, step, allow), &back) {
+                return self.mill_center(&c, depth, allow, plug || flat_limit.is_some(), Some(finish));
             }
         }
         let (paths, flat) = vcarve_paths(&loops, &o);
@@ -2258,11 +2308,12 @@ impl Gen<'_> {
         if !plug && flat && depth.abs() > 0.0 && flat_limit.is_none() {
             self.w("gcw.vFlat", &[("n", self.n.to_string()), ("d", to_fixed(-deepest, 2))]);
         }
-        self.passes = v_passes(deepest, self.step_z, if plug { 0.0 } else { allow });
+        self.passes = v_passes(deepest, self.step_z, allow);
         let mut prev = 0.0;
         let last = self.passes.len().saturating_sub(1);
         for (i, lz) in self.passes.clone().into_iter().enumerate() {
             let rough = rough_rings(&paths, lz, i < last, self.step_z, &o);
+            let keep = if i == last && i > 0 && allow > 0.0 { self.finish_feed_on(finish) } else { self.feed_xy };
             for p in paths.iter().enumerate().filter(|(k, p)| p.z < prev - 1e-6 && rough(*k)).map(|(_, p)| p) {
                 let z = mx(p.z, lz);
                 let s0 = p.pts[0];
@@ -2278,6 +2329,7 @@ impl Gen<'_> {
                     self.push(&s);
                 }
             }
+            self.finish_feed_off(keep);
             prev = lz;
         }
         // flache Spitze: einmal die Mitte entlang, sonst bleiben dort, wo die Ringe enden, Stufen stehen (Issue #32)
@@ -2325,7 +2377,8 @@ impl Gen<'_> {
 
     /// V-Carve auf der Mittellinie: X, Y und Z zugleich. Wo es in frisches Material nach unten geht, taucht der Stichel
     /// nie schneller ein als mit dem Eintauch-Vorschub
-    fn mill_center(&mut self, c: &Center, depth: f64, allow: f64, cleared: bool) {
+    /// `finish` = own feed of the finishing pass (only with an allowance)
+    fn mill_center(&mut self, c: &Center, depth: f64, allow: f64, cleared: bool, finish: Option<&Shape>) {
         if c.passes.iter().all(|p| p.is_empty()) {
             return self.wn("gcw.vEmpty");
         }
@@ -2333,8 +2386,15 @@ impl Gen<'_> {
             self.w("gcw.vFlat", &[("n", self.n.to_string()), ("d", to_fixed(-c.deepest, 2))]);
         }
         self.passes = v_passes(c.deepest, self.step_z, allow);
-        let runs: Vec<Run> = c.passes.iter().flatten().cloned().collect();
+        let last = if finish.is_some_and(|s| s.finish_feed.is_some()) && allow > 0.0 && c.passes.len() > 1 { c.passes.len() - 1 } else { c.passes.len() };
+        let runs: Vec<Run> = c.passes[..last].iter().flatten().cloned().collect();
         self.center_runs(&runs);
+        if let Some(s) = finish.filter(|_| last < c.passes.len()) {
+            self.safe();
+            let keep = self.finish_feed_on(s);
+            self.center_runs(&c.passes[last]);
+            self.finish_feed_off(keep);
+        }
         self.safe();
     }
 
@@ -2373,7 +2433,8 @@ impl Gen<'_> {
     /// Vorschub des Schaftfräsers. Konturen gerade/ungerade wie beim V-Carve (Buchstaben mit Löchern)
     /// Inlay plug: the same around the artwork, up to the outline of the area (`v_area`)
     /// `first` = radius of a larger end mill that was here before: then only what it did not reach
-    fn mill_vclear(&mut self, list: &[usize], depth: f64, start: f64, first: Option<f64>) {
+    /// `steps` = steps down by hand (see `Cut::list`)
+    fn mill_vclear(&mut self, list: &[usize], depth: f64, start: f64, first: Option<f64>, steps: &[f64]) {
         let job = self.job;
         // ohne V-Stichel kein V-Carve (das meldet die Form selbst): dann auch nichts ausräumen
         let Some(v) = list.first().and_then(|&k| job.shapes[k].tool).map(|t| &job.tools[t]).filter(|t| t.cone && t.angle > 0.0) else {
@@ -2415,9 +2476,11 @@ impl Gen<'_> {
             let inside: Vec<Region> = zones.into_iter().map(Region::new).collect();
             Reach::new(&edges, big - self.tool_radius - 0.25).with_free(Box::new(move |p| inside.iter().any(|r| r.allows(p))))
         });
-        self.passes = depth_passes(-max_d, self.step_z);
+        self.passes = passes_by(-max_d, self.step_z, steps);
         let passes = self.passes.clone();
         let extra = self.detour(passes.first().copied().unwrap_or(0.0));
+        (self.back, self.back_last) = (job.shapes[list[0]].mill_back, job.shapes[list[0]].mill_back_last);
+        let mut sides: Vec<PocketPath> = Vec::new();
         // je Fläche ein Plan (pocketlink.rs): zwischen den Flächen wird immer abgehoben
         let mut plans: Vec<pocketlink::Plan> = Vec::new();
         for (outer, isl) in &list_of {
@@ -2428,6 +2491,9 @@ impl Gen<'_> {
             let far = first.map_or(f64::INFINITY, |big| big + d_flat + step);
             let mut paths = paths_in(&z, outer, isl, r, step, strategy, dir, far).0;
             let mut walls = z.finish().len();
+            if self.back {
+                sides.extend(z.finish());
+            }
             if let Some(done) = done.as_ref().filter(|d| !d.is_empty()) {
                 paths = paths.into_iter().flat_map(|p| done.rest(&p.pts, p.closed)).filter(|p| p.0.len() > 1).map(|(pts, closed)| PocketPath { pts, closed, helix: None }).collect();
                 walls = 0;
@@ -2439,10 +2505,12 @@ impl Gen<'_> {
         if plans.is_empty() {
             return self.wn(if first.is_some() { "gcw.vClearNothing" } else { "gcw.vClearNarrow" });
         }
+        // there and back only along the walls
+        let on_wall: Vec<Vec<bool>> = plans.iter().map(|p| p.steps.iter().map(|s| s.path.closed && s.path.pts.len() > 1 && s.path.pts.iter().all(|q| sides.iter().any(|w| dist_to_path(*q, &w.pts, w.closed) < 1e-4))).collect()).collect();
         let one = plans.len() == 1;
         for (i, &z) in passes.iter().enumerate() {
             let prev_z = if i > 0 { passes[i - 1] } else { 0.0 };
-            for (plan, n) in plans.iter().flat_map(|p| (0..p.steps.len()).map(move |n| (p, n))) {
+            for (plan, wall, n) in plans.iter().zip(&on_wall).flat_map(|(p, w)| (0..p.steps.len()).map(move |n| (p, w[n], n))) {
                 let (p, s) = (&plan.steps[n].path, plan.steps[n].path.pts[0]);
                 let link = if n > 0 { plan.steps[n].link.as_ref() } else if i > 0 && one { plan.again.as_ref() } else { None };
                 match link {
@@ -2461,8 +2529,12 @@ impl Gen<'_> {
                 if p.closed {
                     self.g1(s);
                 }
+                if wall {
+                    self.go_back(&p.pts, true, z);
+                }
             }
         }
+        self.back = false;
         self.safe();
     }
 
@@ -2513,7 +2585,7 @@ impl Gen<'_> {
             for z in self.passes.clone() {
                 self.plunge_straight(z);
                 let mut s = format!("{cmd} {top} I0.000 J{}\n", f3(-r));
-                if self.back {
+                if self.back_at(z) {
                     s += &format!("{} {top} I0.000 J{}\n", if cmd == "G3" { "G2" } else { "G3" }, f3(-r));
                 }
                 self.push(&s);
@@ -2738,7 +2810,7 @@ impl Gen<'_> {
                     self.g1(s);
                 }
                 if on_wall[n] {
-                    self.go_back(&p.pts, true);
+                    self.go_back(&p.pts, true, z);
                 }
             }
         }
@@ -2794,7 +2866,7 @@ impl Gen<'_> {
                 }
                 if w.closed {
                     self.g1(start);
-                    self.go_back(&w.pts, true);
+                    self.go_back(&w.pts, true, z);
                 }
                 // zurück in den freien Bereich, von dort geht es zur nächsten Wand
                 at = if w.closed { entry } else { nearest_on(&paths, w.pts[w.pts.len() - 1]) }.filter(|_| !left.is_empty());
@@ -2845,7 +2917,7 @@ impl Gen<'_> {
         }
         for (i, z) in self.passes.clone().into_iter().enumerate() {
             // zurück zum Anfang erst oben: gerade zurück liefe die Sehne quer durch ungefrästes Material (wie mill_path)
-            if i > 0 && self.back {
+            if i > 0 && self.back_always() {
                 // there and back: the bit is at the start again
             } else if i > 0 && self.both_ways {
                 // hin und her: am Ende des Bogens tiefer und denselben Bogen zurück
@@ -2861,7 +2933,7 @@ impl Gen<'_> {
             let cmd = if clockwise { "G2" } else { "G3" };
             let line = format!("G1 Z{} F{}\nF{}\n{cmd} X{} Y{} I{} J{}\n", f2(z), js_num(self.plunge), js_num(self.feed_xy), f3(end[0]), f3(end[1]), f3(i_val), f3(j_val));
             self.push(&line);
-            if self.back {
+            if self.back_at(z) {
                 let line = format!("{} X{} Y{} I{} J{}\n", if clockwise { "G3" } else { "G2" }, f3(start[0]), f3(start[1]), f3(center[0] - end[0]), f3(center[1] - end[1]));
                 self.push(&line);
             }
@@ -3006,7 +3078,7 @@ impl Gen<'_> {
         self.g0(entry.unwrap_or(start));
         let passes = self.passes.clone();
         for (i, &z) in passes.iter().enumerate() {
-            if !closed && i > 0 && !self.back {
+            if !closed && i > 0 && !self.back_always() {
                 self.safe();
                 self.g0(start);
             }
@@ -3022,7 +3094,7 @@ impl Gen<'_> {
             if closed {
                 self.g1(start);
             }
-            self.go_back(pts, closed);
+            self.go_back(pts, closed, z);
         }
         if let Some(e) = entry {
             if self.cur_lead.as_ref().is_some_and(|l| l.out) {
@@ -3722,13 +3794,34 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
         }
         None => job,
     };
-    let mut g = Gen { job, out: String::new(), tool_radius: 1.5, step_z: 1.5, feed_xy: 800.0, rpm: 12000.0, plunge: 300.0, ramp_tan: 0.0, passes: vec![], cur_lead: None, cur_shape: 0, reamer: false, tool: None, converted: false, pass_top: 0.0, skin_depth: None, warns: vec![], threads: vec![], sections: vec![], n: 0, skin_ignored: 0, both_ways: false, back: false, blade: crate::dragknife::START };
+    let mut g = Gen { job, out: String::new(), tool_radius: 1.5, step_z: 1.5, feed_xy: 800.0, rpm: 12000.0, plunge: 300.0, ramp_tan: 0.0, passes: vec![], cur_lead: None, cur_shape: 0, reamer: false, tool: None, converted: false, pass_top: 0.0, skin_depth: None, warns: vec![], threads: vec![], sections: vec![], n: 0, skin_ignored: 0, both_ways: false, back: false, back_last: false, blade: crate::dragknife::START };
 
     // ---- Kopf ----
     let head = format!("G21 {}\nG90 {}\nG0 Z{} {}\n", g.c("gc.unitMm", &[]), g.c("gc.absolute", &[]), f2(SAFE_Z), g.c("gc.safeZ", &[]));
     g.push(&head);
     let starts = starts_of(job);
-    let groups = tool_groups(job, &starts);
+    let mut groups = tool_groups(job, &starts);
+    // steps switched off in the toolpath list
+    let n_shapes = job.shapes.len();
+    let step_name = |k: usize| ["main", "rest", "clear1", "clear2"][(k / n_shapes).min(3)];
+    if !job.marks && job.shapes.iter().any(|s| !s.off.is_empty()) {
+        for g in &mut groups {
+            g.1.iter_mut().for_each(|l| l.retain(|&k| !job.shapes[k % n_shapes].off.iter().any(|o| o == step_name(k))));
+        }
+        groups.retain(|g| g.1.iter().any(|l| !l.is_empty()));
+        // the same bit twice in a row now: no change in between
+        let mut joined: Vec<(Option<usize>, Vec<Vec<usize>>)> = Vec::new();
+        for g in groups {
+            match joined.last_mut() {
+                Some(l) if l.0 == g.0 => l.1.extend(g.1),
+                _ => joined.push(g),
+            }
+        }
+        groups = joined;
+    }
+    for name in job.shapes.iter().filter_map(|s| s.clear_bad.as_ref()) {
+        g.w_once("gcw.clearBad", &[("name", name.clone())]);
+    }
     if job.rest_ignored > 0 {
         g.w("gcw.restIgnored", &[("n", job.rest_ignored.to_string())]);
     }
@@ -3749,7 +3842,15 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
     let mut order_from: P = [0.0, 0.0];
     // Reihenfolge der Formen je Werkzeug zuerst für alle Werkzeuge (der Startpunkt wird von Werkzeug zu Werkzeug weitergetragen)
     let mut turned: HashSet<usize> = HashSet::new();
-    let ordered: Vec<Vec<usize>> = groups.iter().map(|grp| grp.1.iter().flat_map(|list| order(job, list.clone(), &mut order_from, &mut turned)).collect()).collect();
+    let ordered: Vec<Vec<usize>> = groups.iter().map(|grp| grp.1.iter().flat_map(|list| {
+        let mut l = order(job, list.clone(), &mut order_from, &mut turned);
+        if !job.path_order.is_empty() {
+            // by hand; what cuts parts out stays at the end
+            let at = |k: usize| job.path_order.iter().position(|id| *id == job.shapes[k % n_shapes].id).unwrap_or(job.path_order.len());
+            l.sort_by_key(|&k| (job.shapes[k % n_shapes].mode == "outside", at(k)));
+        }
+        l
+    }).collect()).collect();
 
     for (gi, grp) in groups.iter().enumerate() {
         g.start_tool(grp.0, gi, gi > 0);
@@ -3771,6 +3872,14 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
             if job.drift.is_some() {
                 g.push(DRIFT_SLOT);
                 g.push("\n");
+            }
+            let head = g.out.len();
+            let of = &job.shapes[k % n_shapes];
+            let part = step_name(k);
+            if job.marks {
+                g.push(&format!("(@path {}|{part})\n", of.id));
+            } else if !of.label.is_empty() {
+                g.push(&format!("({}{})\n", of.label, match part { "clear1" => " [Clear 1]", "clear2" => " [Clear 2]", "rest" => " [Rest]", _ => "" }));
             }
             let mark = g.out.len();
             let feed_before = g.feed_xy;
@@ -3811,14 +3920,16 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                     })
                     .collect();
                 clear_done.extend(same.iter().map(|o| o + base));
-                g.step_z = tool_step;
-                g.plunge = tool_plunge;
+                let own = if base > 2 * n_all { sh.clear_cut2.as_ref() } else { sh.clear_cut.as_ref() };
+                let (feed, rpm) = own.map_or((tool_feed, tool_rpm), |c| (c.feedrate, c.rpm));
+                g.step_z = own.map_or(tool_step, |c| c.step_z);
+                g.plunge = own.map_or(tool_plunge, |c| c.plunge_feed);
                 last_cut_key = String::new();
-                g.respin(tool_rpm);
-                if tool_feed != g.feed_xy {
-                    let line = format!("F{} {}\n", js_num(tool_feed), g.c("gc.feed", &[("f", js_num(tool_feed))]));
+                g.respin(rpm);
+                if feed != g.feed_xy {
+                    let line = format!("F{} {}\n", js_num(feed), g.c("gc.feed", &[("f", js_num(feed))]));
                     g.push(&line);
-                    g.feed_xy = tool_feed;
+                    g.feed_xy = feed;
                 }
                 form_counter += 1;
                 g.n = form_counter;
@@ -3829,7 +3940,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 let line = format!("\n{}\n", g.c("gc.vclear", &[("n", form_counter.to_string()), ("k", same.len().to_string())]));
                 g.push(&line);
                 let first = sh.v_clear_tool.filter(|_| base > 2 * n_all).map(|t| job.tools[t].diameter / 2.0);
-                g.mill_vclear(&same, sh.depth, if sh.mode == "vplug" { sh.v_start } else { 0.0 }, first);
+                g.mill_vclear(&same, sh.depth, if sh.mode == "vplug" { sh.v_start } else { 0.0 }, first, own.map_or(&[], |c| &c.list));
                 break 'shape;
             }
             // ---- Restmaterial einer Form: Werte des Werkzeugs (kein Material-Profil), dann nur die Stellen, die fehlen ----
@@ -3871,7 +3982,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 }
                 let line = format!("\n{}\n", g.c("gc.rest", &[("n", form_counter.to_string())]));
                 g.push(&line);
-                g.back = rest.mill_back;
+                (g.back, g.back_last) = (rest.mill_back, rest.mill_back_last);
                 g.mill_rest(k);
                 if let Some((plan, set)) = rest_skin {
                     if !plan.last.is_empty() {
@@ -3911,7 +4022,7 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 None => &job.shapes[k],
             };
             g.both_ways = shape.both_ways && shape.open_ends().is_some();
-            g.back = shape.mill_back;
+            (g.back, g.back_last) = (shape.mill_back, shape.mill_back_last);
             g.converted = shape.converted;
             if let Some(id) = shape.parent_chain_id.as_ref().filter(|id| !id.is_empty()) {
                 if !chained.insert(id.clone()) {
@@ -4134,6 +4245,10 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
                 let sunk = sink(&own, from.start, g.plunge, feed_before, SAFE_Z);
                 g.push(&sunk);
             }
+            // (with marks the list learns that this shape was milled together with another one)
+            if g.out.len() == mark && !job.marks {
+                g.out.truncate(head);
+            }
             if k < job.shapes.len() && (from.missing || from.wall) {
                 g.w(if from.missing { "gcw.startNoPocket" } else { "gcw.startWall" }, &[("n", form_counter.to_string())]);
             }
@@ -4167,6 +4282,9 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
             if j.tool != cur_tool {
                 g.start_tool(j.tool, j.gi, true);
                 cur_tool = j.tool;
+            }
+            if job.marks {
+                g.push(&format!("(@path {}|{})\n", j.shape.id, if j.rest { "rest" } else { "main" }));
             }
             g.tool_radius = j.dia / 2.0;
             g.step_z = j.step_z;
@@ -4209,6 +4327,9 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
     }
 
     // ---- Programmende ----
+    if job.marks {
+        g.push("(@path)\n");
+    }
     let foot = format!("\nG0 Z{}\nM5 {}\nG0 X0 Y0 {}\nM30 {}\n", f2(SAFE_Z), g.c("gc.spindleOff", &[]), g.c("gc.park", &[]), g.c("gc.end", &[]));
     g.push(&foot);
     if g.skin_ignored > 0 {
@@ -4220,6 +4341,9 @@ pub fn generate_full(job: &Job) -> Result<Output, String> {
         if d.no_spot {
             g.w("gcw.driftNoSpot", &[]);
         }
+    }
+    if job.fast_down || job.safe_z.is_some() {
+        g.out = crate::approach::run(&g.out, SAFE_Z, job.safe_z.unwrap_or(SAFE_Z), job.fast_down);
     }
     // Bilder neben den Formen (Bildgravur gibt es nur beim Laser): der Hinweis steht ganz vorn
     if job.images > 0 {
@@ -4631,7 +4755,7 @@ mod tests {
         }
     }
     fn job(shapes: Vec<Shape>) -> Job {
-        Job { version: JOB_VERSION, tools: vec![tool()], spindle: "M3".into(), texts: texts(), shapes, pocket_strategy: String::new(), feed_adapt: None, drift: None, helix_tan: 0.0, lead_others: vec![], warn_texts: HashMap::new(), rest_ignored: 0, images: 0, tool_table: false, no_tool: None, tool_order: vec![] }
+        Job { version: JOB_VERSION, tools: vec![tool()], spindle: "M3".into(), texts: texts(), shapes, pocket_strategy: String::new(), feed_adapt: None, drift: None, helix_tan: 0.0, lead_others: vec![], warn_texts: HashMap::new(), rest_ignored: 0, images: 0, tool_table: false, no_tool: None, tool_order: vec![], path_order: vec![], safe_z: None, fast_down: false, marks: false }
     }
 
     /// „Standard“ (kein Werkzeug in der Bibliothek) kann die Vorschau nicht erzeugen – die Bibliothek behält immer ein
@@ -4658,6 +4782,59 @@ mod tests {
         j.no_tool = Some(NoTool { change: "M6 T0 ".into(), ..Default::default() });
         let table = generate_full(&j).unwrap();
         assert!(table.gcode.starts_with("G21 (unit mm)\nG90 (absolute)\nG0 Z5.00 (safe height)\nM6 T0 (load tool 1: Standard, 3.0 mm)\n\n(Tool: Standard, diameter 3.0 mm)\nM3 S12000"));
+    }
+
+    /// Toolpath list: a step that is off is missing, everything else stays the same; the order; names; safe height; fast way down
+    #[test]
+    fn steps_off_order_names_and_the_way_down() {
+        let at = |x: f64, id: &str| {
+            let mut s = square("pocket");
+            s.points.iter_mut().for_each(|p| p[0] += x);
+            (s.x, s.id) = (s.x + x, id.into());
+            s
+        };
+        let both = job(vec![at(0.0, "a"), at(200.0, "b")]);
+        let plain = generate(&both).unwrap();
+        let mut one = both.clone();
+        one.shapes[1].off = vec!["main".into()];
+        assert_eq!(generate(&one).unwrap(), generate(&job(vec![at(0.0, "a")])).unwrap());
+        // a step the shape does not have changes nothing
+        one.shapes[1].off = vec!["clear1".into()];
+        assert_eq!(generate(&one).unwrap(), plain);
+        // everything off: a program without a cut
+        one.shapes.iter_mut().for_each(|s| s.off = vec!["main".into()]);
+        assert!(!generate(&one).unwrap_or_default().contains("G1 "));
+        // marks for the list only when asked for, and nothing else changes then
+        let mut m = both.clone();
+        m.marks = true;
+        let marked = generate(&m).unwrap();
+        assert!(marked.contains("(@path a|main)") && marked.contains("(@path b|main)") && !plain.contains("@path"));
+        assert_eq!(marked.lines().filter(|l| !l.starts_with("(@path")).collect::<Vec<_>>(), plain.lines().collect::<Vec<_>>());
+        // order by hand
+        let first_x = |g: &str| g.lines().find(|l| l.starts_with("G0 X")).unwrap().to_string();
+        let mut o = both.clone();
+        o.path_order = vec!["b".into(), "a".into()];
+        assert_ne!(first_x(&generate(&o).unwrap()), first_x(&plain));
+        // typed name in the program
+        let mut n = both.clone();
+        n.shapes[0].label = "Lid tree".into();
+        assert!(generate(&n).unwrap().contains("(Lid tree)"));
+        // lower safe height, fast down to the last depth: same cuts, less time
+        let mut f = both.clone();
+        (f.safe_z, f.fast_down) = (Some(3.0), true);
+        let fast = generate(&f).unwrap();
+        assert!(!fast.contains("Z5.00") && fast.contains("Z3.00"), "{fast}");
+        let cuts = |g: &str| g.lines().filter(|l| l.starts_with("G1 X")).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(cuts(&fast), cuts(&plain));
+    }
+    /// a bit without a flat end was chosen for clearing: the job says so, once per bit
+    #[test]
+    fn clearing_with_a_bit_that_is_not_flat() {
+        let mut j = job(vec![square("pocket"), square("pocket")]);
+        j.warn_texts.insert("gcw.clearBad".into(), "not flat: {name}".into());
+        j.shapes.iter_mut().for_each(|s| s.clear_bad = Some("Radius 6".into()));
+        let w: Vec<String> = generate_full(&j).unwrap().warnings.into_iter().map(|w| w.text).collect();
+        assert_eq!(w.iter().filter(|t| *t == "not flat: Radius 6").count(), 1, "{w:?}");
     }
 
     /// Bilder neben den Formen: der Hinweis steht vor allen anderen

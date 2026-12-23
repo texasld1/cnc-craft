@@ -504,7 +504,17 @@ impl App {
             Some(true) => {
                 self.st.confirm_clear = false;
                 self.ed.select_all(&self.project);
-                self.ed.delete(&mut self.project);
+                // everything goes: inlays too, with both pieces
+                let ids: Vec<String> = self.project.shapes().iter().filter_map(crate::inlaycalc::tag_of).map(|t| t.0.to_string()).collect();
+                if ids.is_empty() {
+                    self.ed.delete(&mut self.project);
+                } else {
+                    let (before, a) = (self.project.beds.clone(), self.project.active);
+                    ids.iter().for_each(|id| crate::inlaylock::delete(&mut self.project, id));
+                    self.project.beds[a].clear();
+                    self.ed.sel.clear();
+                    self.ed.record_free(&mut self.project, before);
+                }
                 self.refresh(false);
             }
             Some(false) => self.st.confirm_clear = false,

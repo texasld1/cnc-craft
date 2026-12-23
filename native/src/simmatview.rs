@@ -187,6 +187,29 @@ pub fn auto_thickness(p: &Program, dia: f64) -> f64 {
     1f64.max(jsmath::js_round(t * 100.0) / 100.0)
 }
 
+/// Bits of the last jobs made here, section by section. The text of a job names its bits only, and a name may stand for two bits or
+/// for one that was changed since
+static MADE: std::sync::Mutex<Vec<(u64, Vec<Option<Value>>)>> = std::sync::Mutex::new(vec![]);
+fn job_key<'a>(lines: impl Iterator<Item = &'a str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    lines.map(str::trim).filter(|l| !l.is_empty()).for_each(|l| l.hash(&mut h));
+    h.finish()
+}
+pub fn remember_bits(gcode: &str, bits: Vec<Option<Value>>) {
+    let k = job_key(gcode.split('\n'));
+    if let Ok(mut m) = MADE.lock() {
+        m.retain(|x| x.0 != k);
+        m.push((k, bits));
+        let n = m.len().saturating_sub(12);
+        m.drain(..n);
+    }
+}
+fn known_bits(lines: &[&str]) -> Option<Vec<Option<Value>>> {
+    let k = job_key(lines.iter().copied());
+    MADE.lock().ok()?.iter().find(|x| x.0 == k).map(|x| x.1.clone())
+}
+
 /// Fräser je Abschnitt (carveTools in simulation.ts): Name aus der Bibliothek, „D=…“ oder der eigene Kommentar; ohne
 /// Angabe der vorige bzw. das gewählte Werkzeug
 pub fn carve_tools(lines: &[&str], lib: &[Value], active: Option<usize>, tpls: &[String]) -> Vec<Option<Value>> {
@@ -210,7 +233,11 @@ pub fn carve_tools(lines: &[&str], lib: &[Value], active: Option<usize>, tpls: &
         };
         out.push(v);
     }
-    out
+    // made here: exactly the bits it was calculated with
+    match known_bits(lines) {
+        Some(b) if b.len() == out.len() && b.iter().all(Option::is_some) => b,
+        _ => out,
+    }
 }
 
 /// Was die Ansicht zum Rechnen braucht (aus Einstellungen und Programm, auf dem Hauptfaden bestimmt)

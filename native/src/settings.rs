@@ -56,6 +56,10 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 pub fn changed() {
     GEN.fetch_add(1, Ordering::SeqCst);
 }
+/// changes with every change of the settings made here
+pub fn generation() -> u64 {
+    GEN.load(Ordering::SeqCst)
+}
 pub fn stamp(p: Option<&Path>) -> Stamp {
     let gen = GEN.load(Ordering::SeqCst); // vor dem Nachsehen: eine Änderung dazwischen führt nur zu einmal mehr Lesen
     let m = p.and_then(|p| std::fs::metadata(p).ok()).and_then(|m| Some((m.modified().ok()?, m.len())));

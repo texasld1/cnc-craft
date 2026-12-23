@@ -642,6 +642,7 @@ impl App {
                     self.refresh(false);
                 }
             }
+            "delete" if self.inlay_ask_delete() => {}
             "delete" => {
                 self.ed.delete(&mut self.project);
                 self.refresh(false);
@@ -1000,6 +1001,8 @@ impl App {
         };
         // Hilfslinien (guides.rs)
         self.guide_overlay(ui.ctx(), &p, vr);
+        // toolpaths, while the "Job" tab is open (pathui.rs)
+        self.paths_overlay(ui, &p, vr);
         // Auswahl
         if !self.ed.sel.is_empty() {
             let mut segs = Vec::new();
@@ -1520,6 +1523,11 @@ impl App {
         }
         if by_laser && !self.project.laser_step() {
             crate::rpjob::hint(ui, &self.tx.t("lst.setThere"));
+            return;
+        }
+        // part of an inlay: only to read (inlayui.rs)
+        if let Some((id, true)) = self.inlay_locked_sel() {
+            self.inlay_locked_card(ui, &id);
             return;
         }
         // Werkzeug, Bahn-Korrektur und Fräs-Werte bzw. Plasma-Knöpfe (rpanel.rs)

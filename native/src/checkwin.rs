@@ -164,7 +164,7 @@ impl App {
             deep: self.tx.raw("stock.tooDeep").split('{').next().unwrap_or("").to_string(),
             warnings,
             nut,
-            serious: vec![self.tx.t("gcw.inlayStale"), self.tx.t("gcw.inlayEdited")],
+            serious: vec![self.tx.t("gcw.inlayStale"), self.tx.t("gcw.inlayEdited"), self.tx.t("gcw.inlayBit"), self.tx.raw("gcw.clearBad").split('{').next().unwrap_or("").to_string()],
             cutting: jobcheck::Cutting { material, rec, spindle_w: num("spindleW"), max_rpm: num("maxRpm") },
         };
         let (tx, rx) = mpsc::channel();
@@ -303,7 +303,7 @@ enum Hit {
 }
 /// Ein Punkt der Liste, zum Aufklappen; Antwort: angeklickte Stelle
 fn item_row(ui: &mut egui::Ui, i: &Item, tx: &Texts) -> Option<Hit> {
-    let inlay = [tx.t("gcw.inlayStale"), tx.t("gcw.inlayEdited")];
+    let inlay = [tx.t("gcw.inlayStale"), tx.t("gcw.inlayEdited"), tx.t("gcw.inlayBit")];
     let (col, mark, state) = look(i.state);
     let mut hit = None;
     let id = ui.make_persistent_id(("jobcheck", i.id, i.state));

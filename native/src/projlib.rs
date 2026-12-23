@@ -47,7 +47,9 @@ fn remap(p: &mut Project, k: Kind, moved: &[(String, String)]) {
                 set(s.get_mut("vClearToolId"));
                 set(s.get_mut("vClearToolId2"));
                 // Schnittwerte der Form (millProfiles.ts)
-                set(s.get_mut("cutData").filter(|c| c.is_object()).and_then(|c| c.get_mut("toolId")));
+                for k in ["cutData", "clearCut", "clearCut2"] {
+                    set(s.get_mut(k).filter(|c| c.is_object()).and_then(|c| c.get_mut("toolId")));
+                }
             }
             Kind::Laser => set(s.get_mut("laserLayerId")),
             Kind::Plasma => set(s.get_mut("plasmaCutId")),

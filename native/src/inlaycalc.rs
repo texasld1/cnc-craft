@@ -72,6 +72,15 @@ pub struct Set {
     pub hold: String,
     pub over: f64,
     pub skin: f64,
+    /// own feeds, speeds and passes per bit (inlaycut.rs)
+    pub own: Vec<crate::inlaycut::Own>,
+    /// direction of the end mills that clear: "" | "climb" | "conventional" | "both" (counts along the walls)
+    pub clear_dir: String,
+    /// "both" goes back only at the last depth
+    pub back_last: bool,
+    /// finishing allowance of the V-bit for both pieces and its feed for the last pass (0 = the usual one)
+    pub allow: f64,
+    pub v_feed: f64,
 }
 impl Default for Set {
     fn default() -> Self {
@@ -80,6 +89,7 @@ impl Default for Set {
             mw: 0.0, mh: 0.0, mt: 12.7, margin: 12.7, sides: [12.7; 4], area: "min".into(), place: "center".into(),
             same_v: true, same_clear: true, m_v_tool: String::new(), m_clear_tool: String::new(), m_clear_tool2: String::new(), cutout: true,
             f_cut: String::new(), f_rect: [0.0; 3], m_cut: String::new(), cut_tool: String::new(), cut_dir: String::new(), hold: "through".into(), over: 0.254, skin: 0.508,
+            own: vec![], clear_dir: String::new(), back_last: false, allow: 0.0, v_feed: 0.0,
         }
     }
 }
@@ -161,7 +171,7 @@ pub fn is_v(t: &Value) -> bool {
 }
 /// a bit with a flat end that clears a floor (like v_clear in milljob.rs)
 pub fn is_flat(t: &Value) -> bool {
-    matches!(libdata::text(t, "type"), "" | "endmill" | "bullnose" | "facemill") && libdata::num(t, "diameter") > 0.0
+    matches!(libdata::text(t, "type"), "" | "endmill" | "bullnose" | "facemill") && libdata::num(t, "diameter") > 0.0 && !crate::milljob::leaves_ridges(t)
 }
 /// how deep the cone of this bit reaches (mm)
 pub fn cone_depth(t: &Value) -> f64 {
@@ -390,6 +400,15 @@ fn cut_values(s: &mut Value, set: &Set, thick: f64, id: &str) {
     }
     put(s, "inlay", tag(id, "c"));
 }
+/// An outline of the drawing that was used for the cut-out gets the values back it had before
+pub fn give_back(s: &mut Value) {
+    let was = s["inlay"]["own"].clone();
+    drop_keys(s, &["inlay", "millingMode", "millingDepth", "toolId", "millDir", "millBackLast", "cutData", "stepCut"]);
+    drop_keys(s, &HOLD_KEYS);
+    for (k, v) in was.as_object().into_iter().flatten() {
+        put(s, k, v.clone());
+    }
+}
 /// Cut-out of the female piece on its bed: make it, change it or take it back. An outline of the drawing remembers what it was
 pub fn female_cut(bed: &mut Vec<Value>, set: &Set, art: &Art, id: &str, seed: &mut u64) {
     let mine = |s: &Value| tag_of(s) == Some((id, "c"));
@@ -397,12 +416,7 @@ pub fn female_cut(bed: &mut Vec<Value>, set: &Set, art: &Art, id: &str, seed: &m
     let old = bed.iter().find(|s| mine(s) && !own(s)).cloned();
     bed.retain(|s| !(mine(s) && !own(s)));
     for s in bed.iter_mut().filter(|s| mine(s) && id_of(s) != set.f_cut) {
-        let was = s["inlay"]["own"].clone();
-        drop_keys(s, &["inlay", "millingMode", "millingDepth", "toolId", "millDir", "cutData", "stepCut"]);
-        drop_keys(s, &HOLD_KEYS);
-        for (k, v) in was.as_object().into_iter().flatten() {
-            put(s, k, v.clone());
-        }
+        give_back(s);
     }
     if set.f_cut == "rect" {
         let Some(o) = female_outline(set, &[], art.min, art) else { return };
@@ -415,7 +429,7 @@ pub fn female_cut(bed: &mut Vec<Value>, set: &Set, art: &Art, id: &str, seed: &m
         bed.push(s);
     } else if let Some(s) = bed.iter_mut().find(|s| !set.f_cut.is_empty() && id_of(s) == set.f_cut && usable(s)) {
         let was = s.pointer("/inlay/own").cloned().unwrap_or_else(|| {
-            let keys = ["millingMode", "millingDepth", "toolId", "millDir", "cutData", "stepCut"].iter().chain(&HOLD_KEYS).chain(&OTHER_KEYS);
+            let keys = ["millingMode", "millingDepth", "toolId", "millDir", "millBackLast", "cutData", "stepCut"].iter().chain(&HOLD_KEYS).chain(&OTHER_KEYS);
             Value::Object(keys.filter_map(|k| Some((k.to_string(), s.get(*k)?.clone()))).collect())
         });
         cut_values(s, set, set.ft, id);
@@ -984,6 +998,7 @@ pub fn make_male(art: &Art, set: &Set, tools: &[Value], id: &str, female: &[&Val
     let m: Vec<&Value> = plugs.iter().collect();
     link["ms"] = json!(signature(&m));
     link["mk"] = json!(cut_key(&m, tools));
+    link["bits"] = crate::inlaycut::snapshot(set, tools);
     link["bs"] = if own { Value::Array(vec![]) } else { json!(signature(&[&bound])) };
     put(&mut bound, "inlay", link);
     let mut out = vec![bound];
@@ -1024,6 +1039,8 @@ pub enum State {
     Stale,
     /// the plug itself was changed by hand and no longer fits
     Edited,
+    /// a bit has another shape in the Library now
+    Bit,
 }
 /// One inlay of the project
 #[derive(Clone, Debug)]
@@ -1069,6 +1086,8 @@ pub fn links(p: &Project, tools: &[Value]) -> Vec<Link> {
                 State::Stale
             } else if !same_signature(&signature(&m), &sig("ms")) || link["mk"] != json!(cut_key(&key, tools)) {
                 State::Edited
+            } else if !crate::inlaycut::reshaped(&link["bits"], tools).is_empty() {
+                State::Bit
             } else {
                 State::Ok
             };
@@ -1100,7 +1119,7 @@ fn bits<'a>(shapes: &[&'a Value]) -> Option<[&'a str; 2]> {
 }
 
 /// Settings with what was changed at the pocket itself since (depth, bits)
-pub fn taken_over(p: &Project, l: &Link) -> Set {
+pub fn taken_over(p: &Project, l: &Link, tools: &[Value]) -> Set {
     let mut set = l.set.clone();
     let f = parts(p, l.female, &l.id, "f");
     if let Some(d) = f.first().and_then(|s| s.get("millingDepth")).and_then(Value::as_f64).filter(|d| *d != 0.0) {
@@ -1140,7 +1159,25 @@ pub fn taken_over(p: &Project, l: &Link) -> Set {
             set.f_off = [now[0] - set.fx, now[1] - set.fy];
         }
     }
+    // the feeds and depths it was made with stay
+    let mine: Vec<&Value> = p.beds.iter().flatten().filter(|s| tag_of(s).is_some_and(|t| t.0 == l.id)).collect();
+    let old = snap_of(&mine).is_null();
+    if let Some(s) = f.first().filter(|_| old) {
+        set.allow = libdata::num(s, "finishAllow").max(0.0);
+        set.clear_dir = crate::inputs::clean_mill_dir(&json!(libdata::text(s, "millDir"))).to_string();
+    }
+    crate::inlaycut::keep(&mut set, snap_of(&mine), &mine, tools);
     set
+}
+/// the bits as they were when the pieces were made
+fn snap_of<'a>(shapes: &[&'a Value]) -> &'a Value {
+    shapes.iter().find_map(|s| s.pointer("/inlay/bits")).unwrap_or(&Value::Null)
+}
+/// (bits with other feeds or speeds in the Library than this inlay was made with, bits that have another shape now)
+pub fn changed_bits(p: &Project, l: &Link, tools: &[Value]) -> (Vec<String>, Vec<String>) {
+    let mine: Vec<&Value> = p.beds.iter().flatten().filter(|s| tag_of(s).is_some_and(|t| t.0 == l.id)).collect();
+    let snap = snap_of(&mine);
+    (crate::inlaycut::keep(&mut l.set.clone(), snap, &mine, tools), crate::inlaycut::reshaped(snap, tools))
 }
 
 /// Bring the artwork to its place on the female board. What lies around it on the bed (the outline of a lid, for instance)
@@ -1193,9 +1230,30 @@ pub fn build(ed: &mut Editor, p: &mut Project, set: &Set, src: &BTreeSet<usize>,
     let new = make_male(&read, set, tools, &id, &refs, cut.as_deref(), &old, &mut ed.seed);
     p.beds[male].retain(|s| !mine(s));
     p.beds[male].extend(new);
-    ed.record_beds(p, before);
+    for s in p.beds.iter_mut().flatten().filter(|s| tag_of(s).is_some_and(|t| t.0 == id)) {
+        crate::inlaycut::apply(s, set, tools);
+    }
+    keep_names(p, &before, &id);
+    ed.record_free(p, before);
     ed.sel.clear();
     Some(male)
+}
+
+/// Made again: the names typed in the toolpath list and the cuts switched off there stay
+fn keep_names(p: &mut Project, before: &[Vec<Value>], id: &str) {
+    for (bed, old) in p.beds.iter_mut().zip(before) {
+        let old: Vec<(&str, &Value)> = old.iter().filter_map(|s| tag_of(s).filter(|t| t.0 == id).map(|t| (t.1, s))).collect();
+        for s in bed.iter_mut() {
+            let Some(part) = tag_of(s).filter(|t| t.0 == id).map(|t| t.1.to_string()) else { continue };
+            for (key, same) in [("pathName", part == "c"), ("pathOff", true)] {
+                // a name counts for the whole piece, but the cut-out has its own
+                let v = old.iter().filter(|o| if same { o.0 == part } else { o.0 != "c" }).find_map(|o| o.1.get(key));
+                if let Some(v) = v.filter(|_| s.get(key).is_none()) {
+                    put(s, key, v.clone());
+                }
+            }
+        }
+    }
 }
 
 /// Cut the link: both pieces stay as they are
@@ -1206,5 +1264,5 @@ pub fn unlink(ed: &mut Editor, p: &mut Project, id: &str) {
             drop_keys(s, &["inlay"]);
         }
     }
-    ed.record_beds(p, before);
+    ed.record_free(p, before);
 }

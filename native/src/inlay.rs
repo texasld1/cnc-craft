@@ -89,6 +89,9 @@ struct Wiz {
     fit: Option<Result<Fit, String>>,
     cut_y: f64,
     pics: draw::Pics,
+    /// dial positions of the router; bits with other values in the Library than this inlay was made with
+    dial: Option<Vec<f64>>,
+    changed: Vec<String>,
 }
 #[derive(Default)]
 struct Dlg {
@@ -154,6 +157,7 @@ impl Wiz {
         Wiz {
             step: 0, set, female, ids, link: None, name: String::new(), shapes: vec![], raw: Art::default(), art: Art::default(), around: vec![], cut: None, lid: None, auto_m: true, view: View::Female, exploded: false, origin: false, paths: false,
             preset: String::new(), preset_name: String::new(), saving: false, job: None, asked: None, fit: None, cut_y: f64::NAN, pics: Default::default(),
+            dial: crate::inlayui::dial_table(&Settings::load()), changed: vec![],
         }
     }
     /// numbers of the artwork on its bed
@@ -242,7 +246,7 @@ enum Act {
 // ------------------------------------------------------------------ building blocks of the window
 
 /// number field for a length, as wide as its column, with the label above
-fn field(ui: &mut egui::Ui, w: f32, label: &str, v: &mut f64) -> bool {
+pub fn field(ui: &mut egui::Ui, w: f32, label: &str, v: &mut f64) -> bool {
     let mut hit = false;
     ui.allocate_ui(vec2(w, 44.0), |ui| {
         ui.vertical(|ui| {
@@ -270,7 +274,7 @@ fn fields(ui: &mut egui::Ui, list: &mut [(String, &mut f64)]) -> Option<usize> {
     });
     hit
 }
-fn head(ui: &mut egui::Ui, title: &str, badge: &str) {
+pub fn head(ui: &mut egui::Ui, title: &str, badge: &str) {
     ui.horizontal(|ui| {
         look::h3(ui, title);
         if !badge.is_empty() {
@@ -288,11 +292,11 @@ fn pill(ui: &mut egui::Ui, text: &str, c: Color32) {
 fn title(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).font(theme::font(15.0, W::Bold)).color(TEXT));
 }
-fn small(ui: &mut egui::Ui, text: &str) {
+pub fn small(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).font(theme::font(9.8, W::Regular)).color(MUTED)).wrap());
 }
 /// switch with its text; the text can be clicked too
-fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
+pub fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     let was = *on;
     ui.horizontal(|ui| {
         look::toggle(ui, on);
@@ -337,7 +341,7 @@ fn bit_row(ui: &mut egui::Ui, name: &str, label: &str, tools: &[Value], id: &str
     out
 }
 /// "text ............ value"
-fn value_row(ui: &mut egui::Ui, text: &str, value: &str, strong: bool) {
+pub fn value_row(ui: &mut egui::Ui, text: &str, value: &str, strong: bool) {
     ui.horizontal(|ui| {
         ui.add(egui::Label::new(RichText::new(text).font(theme::font(10.4, W::Regular)).color(MUTED)).truncate());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(value).font(theme::font(10.8, if strong { W::Bold } else { W::Semi })).color(TEXT)));
@@ -452,6 +456,8 @@ fn left_female(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
         }
     });
     cut_card(ui, w, tx, tools, false);
+    let cuts = !w.set.f_cut.is_empty();
+    spot(ui, "feeds", |ui| crate::inlayui::card(ui, &mut w.set, tx, tools, false, cuts, w.dial.as_deref(), &w.changed));
     look::card(ui, "", |ui| {
         let t = format!("{} {}", if w.origin { "▾" } else { "▸" }, tx.t("inlay.origin"));
         if ui.add(egui::Label::new(RichText::new(t).font(theme::font(11.4, W::Semi)).color(TEXT)).sense(Sense::click())).clicked() {
@@ -640,6 +646,8 @@ fn left_male(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
         }
     });
     cut_card(ui, w, tx, tools, true);
+    let cuts = w.set.cuts_male(&calc::layout(&w.set, w.art.size));
+    spot(ui, "feeds", |ui| crate::inlayui::card(ui, &mut w.set, tx, tools, true, cuts, w.dial.as_deref(), &w.changed));
     look::card(ui, "", |ui| {
         head(ui, &tx.t("inlay.calc"), "");
         calc_table(ui, tx, &w.set);
@@ -795,6 +803,21 @@ fn review(ui: &mut egui::Ui, w: &mut Wiz, tx: &Texts, tools: &[Value]) {
                     let (_, resp) = ui.allocate_exact_size(vec2(cw, ph), Sense::click_and_drag());
                     moved = moved.or(draw::milled(ui, &resp, &fit, show, w.paths && show != sim::Show::Joined, w.cut_y, &mut w.pics));
                     small(ui, &info);
+                    // which bit works how long, in its colour
+                    let bits = match show {
+                        sim::Show::Female => &fit.female.bits[..],
+                        sim::Show::Male => &fit.male.bits[..],
+                        sim::Show::Joined => &[],
+                    };
+                    for (k, name, t) in bits {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().interact_size.y = 14.0;
+                            let (r, _) = ui.allocate_exact_size(vec2(9.0, 12.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.0, crate::rpanel::tool_color(usize::from(*k)));
+                            ui.add(egui::Label::new(RichText::new(format!("{name} · {}", mins(*t))).font(theme::font(9.4, W::Regular)).color(MUTED)).truncate());
+                        });
+                    }
                 });
             });
         }
@@ -915,10 +938,11 @@ impl App {
         let l = self.inlay_link(&id)?;
         Some(state_text(&self.tx, l.state))
     }
-    fn inlay_edit(&mut self, id: &str, step: usize) {
+    pub(crate) fn inlay_edit(&mut self, id: &str, step: usize) {
         let Some(l) = self.inlay_link(id) else { return };
         let ids = ids_of(&self.project.beds[l.female], &calc::numbers(&self.project, l.female, id, "f"));
-        let mut w = Wiz::new(calc::taken_over(&self.project, &l), l.female, ids);
+        let mut w = Wiz::new(calc::taken_over(&self.project, &l, &self.rp_tools()), l.female, ids);
+        w.changed = calc::changed_bits(&self.project, &l, &self.rp_tools()).0;
         w.link = Some(l.id);
         w.auto_m = false;
         w.step = step;
@@ -968,7 +992,7 @@ impl App {
             }
             "regen" => {
                 // the boards come from the link: stored plates belong to the number of a bed, not to this project
-                let set = calc::taken_over(&self.project, &l);
+                let set = calc::taken_over(&self.project, &l, &self.rp_tools());
                 if let Err(Some(place)) = self.inlay_build(&set, None, Some(&l)) {
                     // something is missing: to the place in the wizard
                     self.inlay_edit(id, place.0);
@@ -976,9 +1000,7 @@ impl App {
                 }
             }
             "unlink" => {
-                calc::unlink(&mut self.ed, &mut self.project, id);
-                self.refresh(false);
-                self.log(self.tx.t("inlay.unlinked"));
+                self.inlay_ask_unlink(id);
             }
             _ => {}
         }
@@ -1271,7 +1293,7 @@ impl App {
         w.view = if step == 1 { View::Male } else { View::Female };
         w.step = step.min(2);
         w.follow(&self.project);
-        if let Some(k) = ["cut", "size", "tools"].into_iter().find(|k| v["spot"] == *k) {
+        if let Some(k) = ["cut", "size", "tools", "feeds"].into_iter().find(|k| v["spot"] == *k) {
             jump(&mut w, (step.min(2), k));
         }
         if v["make"] == true {
@@ -1380,11 +1402,12 @@ impl App {
 pub const ACTIONS: [(&str, &str); 6] =
     [("inlay.a.edit", "edit"), ("inlay.a.art", "art"), ("inlay.a.regen", "regen"), ("inlay.a.view", "view"), ("inlay.a.go", "go"), ("inlay.a.unlink", "unlink")];
 
-fn state_text(tx: &Texts, s: State) -> (String, Color32) {
+pub fn state_text(tx: &Texts, s: State) -> (String, Color32) {
     match s {
         State::Ok => (tx.t("inlay.st.ok"), SUCCESS),
         State::Stale => (tx.t("inlay.st.stale"), WARNING),
         State::Edited => (tx.t("inlay.st.edited"), WARNING),
+        State::Bit => (tx.t("inlay.st.bit"), WARNING),
     }
 }
 struct Row {

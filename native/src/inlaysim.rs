@@ -38,6 +38,8 @@ pub struct Piece {
     pub time: f64,
     /// cutting moves from above: x0, y0, x1, y1 and which bit of the program
     pub paths: Vec<([f32; 4], u8)>,
+    /// bits in the order in which they are used: number in the library, name, milling time (s)
+    pub bits: Vec<(u8, String, f64)>,
 }
 /// Both boards put together
 #[derive(Clone)]
@@ -124,9 +126,25 @@ fn mill(p: &Project, st: &Settings, tx: &Texts, plate: [f64; 5]) -> Result<Piece
     let n = cp.n;
     let cut: Vec<(usize, [f32; 4])> = (0..n).filter(|&i| prog.z1[i] < 0.0 || prog.z0[i] < 0.0).map(|i| (i, [prog.x0[i], prog.y0[i], prog.x1[i], prog.y1[i]])).collect();
     let mut l = Live::create(cp, &opts).ok_or_else(|| made.none.clone())?;
-    let paths = cut.iter().map(|&(i, m)| (m, l.cutter_of(i) as u8)).collect();
+    let number = |k: usize| made.section_tools.get(k).and_then(|t| t.as_ref()).map_or(k, |t| (t.0 as usize).saturating_sub(1)) as u8;
+    let paths = cut.iter().map(|&(i, m)| (m, number(l.cutter_of(i)))).collect();
+    let used = bit_times(&prog, |i| number(l.cutter_of(i)), &tools);
     l.run_to(n, 0.0);
-    Ok(Piece { field: Field { nx: l.nx, ny: l.ny, x0: l.x0, y0: l.y0, cell: l.cell, h: std::mem::take(&mut l.h) }, warnings: made.warnings, time, paths })
+    Ok(Piece { field: Field { nx: l.nx, ny: l.ny, x0: l.x0, y0: l.y0, cell: l.cell, h: std::mem::take(&mut l.h) }, warnings: made.warnings, time, paths, bits: used })
+}
+/// Time of every bit, in the order in which they are used
+fn bit_times(g: &crate::gcodesim::Program, of: impl Fn(usize) -> u8, tools: &[Value]) -> Vec<(u8, String, f64)> {
+    let mut out: Vec<(u8, String, f64)> = vec![];
+    for i in 0..g.x0.len() {
+        let k = of(i);
+        if out.last().is_none_or(|b| b.0 != k) && !out.iter().any(|b| b.0 == k) {
+            out.push((k, tools.get(usize::from(k)).map(|t| crate::libdata::text(t, "name").to_string()).unwrap_or_default(), 0.0));
+        }
+        if let Some(b) = out.iter_mut().find(|b| b.0 == k) {
+            b.2 += f64::from(g.dur[i]);
+        }
+    }
+    out
 }
 
 /// Mill and join both pieces. `p` = the project as it is now, `src` = artwork on the bed `female`
@@ -139,6 +157,7 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     art = art_now.placed(set).shapes;
     for s in &mut art {
         calc::make_female(s, set, "preview");
+        crate::inlaycut::apply(s, set, tools);
     }
     let refs: Vec<&Value> = art.iter().collect();
     let read = Art::read(&refs);
@@ -157,7 +176,9 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     }
     calc::female_cut(&mut female_cut, set, &read, "preview", &mut seed);
     female_cut.retain(is_cut);
+    female_cut.iter_mut().for_each(|s| crate::inlaycut::apply(s, set, tools));
     let mut male = calc::make_male(&read, set, tools, "preview", &refs, cut.as_deref(), &[], &mut seed);
+    male.iter_mut().for_each(|s| crate::inlaycut::apply(s, set, tools));
     // cutting out is only counted, not milled: the pictures show the pieces that are glued together
     let male_cut: Vec<Value> = male.iter().filter(|s| is_cut(s)).cloned().collect();
     male.retain(|s| !is_cut(s));
@@ -170,6 +191,7 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     p.beds[female] = art.clone();
     let (fb, mb) = ([set.fx, set.fy, set.fw, set.fh, set.ft], [0.0, 0.0, set.mw, set.mh, set.mt]);
     with_board(&mut st, female, fb);
+    let tools_all = Job { project: &p, settings: &st, tx, grbl: None }.tools_mill();
     let whole = |p: &mut Project, st: &Settings, piece: &mut Piece, cut: &[Value]| {
         if cut.is_empty() {
             return;
@@ -182,7 +204,14 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
                 }
             }
             if let Some(g) = made.gcode {
-                piece.time = crate::gcodesim::parse(&g, &crate::simtab::options()).total_time;
+                let prog = crate::gcodesim::parse(&g, &crate::simtab::options());
+                piece.time = prog.total_time;
+                let sect = crate::simcarve::tool_sections(g.split('\n').map(|x| x.strip_suffix('\r').unwrap_or(x)));
+                let number = |i: usize| {
+                    let k = sect.get(prog.line[i] as usize).map_or(0, |s| (*s).max(0) as usize);
+                    made.section_tools.get(k.min(made.section_tools.len().saturating_sub(1))).and_then(|t| t.as_ref()).map_or(k, |t| (t.0 as usize).saturating_sub(1)) as u8
+                };
+                piece.bits = bit_times(&prog, number, &tools_all);
             }
         }
     };
@@ -326,7 +355,6 @@ pub fn picture(f: &Fit, show: Show, box_: [f64; 4], width: usize, paths: bool) -
         }
     }
     if paths {
-        const BIT: [Color32; 4] = [Color32::from_rgb(0xff, 0x5a, 0x36), Color32::from_rgb(0x2b, 0x6c, 0xff), Color32::from_rgb(0x00, 0x8a, 0x4e), Color32::from_rgb(0x8a, 0x2b, 0xe2)];
         for (l, bit) in if show == Show::Male { &f.male.paths } else { &f.female.paths } {
             let a = [(l[0] as f64 - box_[0]) / k, (box_[3] - l[1] as f64) / k];
             let b = [(l[2] as f64 - box_[0]) / k, (box_[3] - l[3] as f64) / k];
@@ -335,7 +363,7 @@ pub fn picture(f: &Fit, show: Show, box_: [f64; 4], width: usize, paths: bool) -
                 let t = i as f64 / n;
                 let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
                 if x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h {
-                    px[y as usize * w + x as usize] = BIT[*bit as usize % BIT.len()];
+                    px[y as usize * w + x as usize] = crate::rpanel::tool_color(*bit as usize);
                 }
             }
         }
@@ -428,6 +456,65 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// allowance, both ways and own values: the pieces still fit, the values are in the program, both ways take longer
+    #[test]
+    fn cut_parameters_of_the_wizard() {
+        let base = Set { clear_tool: "em3".into(), ..set() };
+        let mut own = Set { clear_dir: "both".into(), cut_dir: "both".into(), allow: 0.3, v_feed: 444.0, ..base.clone() };
+        crate::inlaycut::set_one(crate::inlaycut::own_mut(&mut own, "c1", "em3"), 1, 555.0);
+        let last = Set { back_last: true, ..own.clone() };
+        let (a, b, c) = std::thread::scope(|s| {
+            let l = [&base, &own, &last].map(|x| s.spawn(move || fit(x)));
+            let mut l = l.into_iter().map(|h| h.join().unwrap());
+            (l.next().unwrap(), l.next().unwrap(), l.next().unwrap())
+        });
+        for f in [&a, &b, &c] {
+            assert!(f.fits(), "overlap {:.3} (blur {:.3})", f.overlap, f.blur);
+            let t: f64 = f.female.bits.iter().map(|x| x.2).sum();
+            assert!(f.female.bits.len() == 2 && (t - f.female.time).abs() < 1.0, "{:?} {}", f.female.bits, f.female.time);
+        }
+        assert!(b.female.time > a.female.time && c.female.time > a.female.time && c.female.time < b.female.time, "{} {} {}", a.female.time, b.female.time, c.female.time);
+        // in the project: own feed of the clearing bit and of the last pass; a cut switched off and its name stay when made again
+        let mut p = project(artwork());
+        let mut ed = Editor::new(3);
+        calc::build(&mut ed, &mut p, &own, &(0..4).collect(), None, &tools()).unwrap();
+        let g = |p: &Project, st: &Settings| Job { project: p, settings: st, tx: &Texts::new("en"), grbl: None }.make().ok().unwrap();
+        p.set_active(0);
+        let made = g(&p, &settings());
+        let code = made.gcode.unwrap();
+        assert!(code.contains("F555") && code.contains("F444"), "{:?}", made.warnings);
+        p.set_active(1);
+        let list = crate::pathlist::build(&p, &settings(), &Texts::new("en"));
+        let row = list.rows.iter().find(|r| r.part == "clear1").unwrap_or_else(|| panic!("{:?}", list.rows.iter().map(|r| &r.name).collect::<Vec<_>>()));
+        crate::pathlist::set_on(p.shapes_mut(), &row.ids, &row.part, false);
+        crate::pathlist::rename(p.shapes_mut(), &row.ids, &row.part, "Tree");
+        p.set_active(0);
+        let l = calc::links(&p, &tools()).remove(0);
+        let src = calc::numbers(&p, 0, &l.id, "f");
+        calc::build(&mut ed, &mut p, &own, &src, Some(&l), &tools()).unwrap();
+        assert!(p.beds[1].iter().filter(|x| calc::tag_of(x).unwrap().1 == "m").all(|x| x["pathOff"] == json!(["clear1"]) && x["pathName"] == "Tree"));
+        p.set_active(1);
+        let made = g(&p, &settings());
+        assert!(!made.gcode.as_deref().unwrap().contains("[Clear 1]") && made.warnings.iter().any(|w| w.contains("Tree [Clear 1]")), "{:?}", made.warnings);
+        // the clearing bit is a radius bit now: said before the start, and the simulation carves with exactly this bit
+        let mut t = tools();
+        (t[1]["type"], t[1]["cornerR"]) = (json!("ball"), json!(1.5));
+        let mut st = settings();
+        st.set("cnc_craft_tool_library", json!(t).to_string());
+        p.set_active(0);
+        let made = g(&p, &st);
+        assert!(made.warnings.iter().any(|w| w.contains("does not cut flat")), "{:?}", made.warnings);
+        assert_eq!(calc::links(&p, &t)[0].state, calc::State::Bit);
+        let code = made.gcode.unwrap();
+        let lines: Vec<&str> = code.lines().collect();
+        // the library was changed after the job was made, and two bits have the same name
+        let mut twin = tools();
+        twin.iter_mut().for_each(|x| (x["name"], x["angle"]) = (json!("Bit"), json!(90)));
+        let bits = crate::simmatview::carve_tools(&lines, &twin, Some(0), &[]);
+        // (no flat clearing bit: the V-bit does it alone)
+        assert_eq!(bits.iter().flatten().map(|b| (b["id"].as_str().unwrap(), b["angle"].as_f64())).collect::<Vec<_>>(), [("v60", Some(60.0))]);
     }
 
     #[test]
@@ -638,7 +725,7 @@ mod tests {
         assert!((v - f.set.depth * 30f64.to_radians().tan()).abs() < 1e-9);
         // the small one only follows the large one: shorter than alone
         let len = |f: &Fit, bit: u8| f.male.paths.iter().filter(|p| p.1 == bit).map(|p| ((p.0[2] - p.0[0]) as f64).hypot((p.0[3] - p.0[1]) as f64)).sum::<f64>();
-        assert!(len(&both, 1) < 0.6 * len(&small, 0), "{} {}", len(&both, 1), len(&small, 0));
+        assert!(len(&small, 1) > 1.0 && len(&both, 1) < 0.6 * len(&small, 1), "{} {}", len(&both, 1), len(&small, 1));
         // a second bit that is not smaller is left out
         let f = go("em3", "em");
         assert!(f.fits() && f.male.paths.iter().map(|p| p.1).collect::<BTreeSet<_>>().len() == 2);
@@ -657,7 +744,7 @@ mod tests {
         assert_eq!(state(&p), calc::State::Stale);
         // making both again brings the plug along, with its outline
         let l = calc::links(&p, &t).remove(0);
-        let s = calc::taken_over(&p, &l);
+        let s = calc::taken_over(&p, &l, &t);
         assert!(s.same_clear);
         let src = calc::numbers(&p, 0, &l.id, "f");
         calc::build(&mut ed, &mut p, &s, &src, Some(&l), &t).unwrap();
@@ -670,7 +757,7 @@ mod tests {
         p.beds[1].iter_mut().filter(|s| s["inlay"]["part"] != "c").for_each(|s| s["vClearToolId"] = json!("em"));
         assert_eq!(state(&p), calc::State::Stale);
         let l = calc::links(&p, &t).remove(0);
-        let s = calc::taken_over(&p, &l);
+        let s = calc::taken_over(&p, &l, &t);
         assert_eq!((s.same_clear, s.clear_tool.as_str(), s.male_clear()), (false, "em3", "em"));
         let src = calc::numbers(&p, 0, &l.id, "f");
         calc::build(&mut ed, &mut p, &s, &src, Some(&l), &t).unwrap();
@@ -704,9 +791,9 @@ mod tests {
         near(at(&p, 5), far);
         // made again it stays; moved by hand it stays there too
         let l = calc::links(&p, &t).remove(0);
-        assert_eq!(calc::taken_over(&p, &l).f_place, "center");
+        assert_eq!(calc::taken_over(&p, &l, &t).f_place, "center");
         p.beds[0][..4].iter_mut().for_each(|x| crate::shapes::translate_shape(x, 8.0, -6.0));
-        let s2 = calc::taken_over(&p, &l);
+        let s2 = calc::taken_over(&p, &l, &t);
         assert_eq!(s2.f_place, "free");
         let now = at(&p, 0);
         calc::build(&mut ed, &mut p, &s2, &(0..4).collect(), Some(&l), &t).unwrap();
@@ -738,6 +825,8 @@ mod tests {
         // the link survives the file
         let p2 = Project::parse(&p.to_text()).ok().unwrap();
         assert_eq!(state(&p2), calc::State::Ok);
+        // a file from before the values belonged to the inlay
+        p.beds.iter_mut().flatten().for_each(|x| drop(x["inlay"].as_object_mut().and_then(|o| o.shift_remove("bits"))));
         // moving a whole piece or another feed on the plug changes nothing
         for x in &mut p.beds[1] {
             crate::shapes::translate_shape(x, 7.0, 3.0);
@@ -750,13 +839,13 @@ mod tests {
         }
         assert_eq!(state(&p), calc::State::Stale);
         let l = calc::links(&p, &t).remove(0);
-        let s2 = calc::taken_over(&p, &l);
+        let s2 = calc::taken_over(&p, &l, &t);
         assert_eq!(s2.depth, 3.0);
         let src = calc::numbers(&p, 0, &l.id, "f");
         assert_eq!(calc::build(&mut ed, &mut p, &s2, &src, Some(&l), &t), Some(1));
         assert_eq!((state(&p), p.beds.len(), p.beds[1].len()), (calc::State::Ok, 2, 6));
         let plug = p.beds[1].iter().find(|x| calc::tag_of(x).unwrap().1 == "m").unwrap();
-        assert!((plug["vStart"].as_f64().unwrap() - (3.0 - s.gap)).abs() < 1e-9 && plug["cutData"]["feedrate"] == 777);
+        assert!((plug["vStart"].as_f64().unwrap() - (3.0 - s.gap)).abs() < 1e-9 && plug["cutData"]["feedrate"].as_f64() == Some(777.0));
         // a plug pulled wider by hand
         p.beds[1][2]["w"] = json!(40.0);
         assert_eq!(state(&p), calc::State::Edited);
@@ -885,7 +974,7 @@ mod tests {
         remake(&mut ed, &mut p, &Set { cut_dir: "both".into(), ..s.clone() });
         assert!(p.beds[0][4]["millDir"] == "both" && part(&p, "c")["millDir"] == "both");
         p.beds[0][4]["millDir"] = json!("climb");
-        assert_eq!(calc::taken_over(&p, &calc::links(&p, &t)[0]).cut_dir, "climb");
+        assert_eq!(calc::taken_over(&p, &calc::links(&p, &t)[0], &t).cut_dir, "climb");
         // a rectangle instead: the lid is again what it was, and a rectangle goes away without a trace
         remake(&mut ed, &mut p, &Set { f_cut: "rect".into(), f_rect: [110.0, 80.0, 6.0], m_cut: "".into(), ..s.clone() });
         assert!(own.as_object().unwrap().iter().all(|(k, v)| p.beds[0][4][k] == *v) && p.beds[0][4].get("inlay").is_none());
@@ -922,7 +1011,7 @@ mod tests {
         assert_eq!(calc::board_of(&p, 0).unwrap().0, [set().fx, set().fy, 150.0, 120.0, set().ft]);
         assert_eq!(calc::board_of(&project(artwork()), 0), None);
         let src = calc::numbers(&p, 0, &l.id, "f");
-        let again = calc::taken_over(&p, &l);
+        let again = calc::taken_over(&p, &l, &t);
         calc::build(&mut ed, &mut p, &again, &src, Some(&l), &t).unwrap();
         assert!(p.beds[1].iter().any(|x| x["inlay"]["part"] == "c" && x["tabMode"] == "auto"));
     }

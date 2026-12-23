@@ -495,6 +495,15 @@ impl App {
         let idx: Vec<usize> = crate::edit::Editor::with_groups(&self.project, &self.ed.sel).into_iter().collect();
         let moving: Vec<Value> = idx.iter().filter_map(|&i| self.project.shapes().get(i).cloned()).collect();
         let n = parts(&moving);
+        // a piece of an inlay stays on its bed
+        if moving.iter().any(|s| crate::inlaylock::locked(&self.project, s)) {
+            let a = self.project.active;
+            let was = std::mem::take(&mut before[a]);
+            *self.project.shapes_mut() = was;
+            self.log(self.tx.t("nat.inlay.noBed"));
+            self.refresh(false);
+            return;
+        }
         if o != [0.0, 0.0] {
             for &i in &idx {
                 if let Some(s) = self.project.shapes_mut().get_mut(i) {

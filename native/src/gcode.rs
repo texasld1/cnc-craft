@@ -146,6 +146,27 @@ impl PostSetting {
 /// generateGcodeFull die Werte für seinen Lauf fest (cam.ts, withRunSettings). Das Probestück macht dieselbe Datei (Zwillinge).
 const POST_CTX_REACHES_JOB: bool = true;
 
+/// How the bit comes down (core/src/approach.rs): fast to just above the wood, and how high it moves above it (mm)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Plunge {
+    pub fast: bool,
+    pub safe: f64,
+}
+impl Plunge {
+    pub const KEY: &'static str = "cnc_craft_plunge";
+    pub const NORMAL: f64 = 5.0;
+    /// on unless switched off; the reference programs of the tests are from before this setting
+    const FAST: bool = !cfg!(test);
+    pub fn load(st: &Settings) -> Plunge {
+        let v = st.json(Self::KEY).unwrap_or(Value::Null);
+        let safe = v.get("safe").and_then(Value::as_f64).filter(|z| z.is_finite()).map_or(Self::NORMAL, |z| z.clamp(1.0, 100.0));
+        Plunge { fast: v.get("fast").and_then(Value::as_bool).unwrap_or(Self::FAST), safe }
+    }
+    pub fn text(&self) -> String {
+        json!({ "fast": self.fast, "safe": self.safe }).to_string()
+    }
+}
+
 /// Alle Steuerungen (POSTS, core/src/posts.rs) in der Reihenfolge der Auswahl
 pub fn post_list() -> Vec<Value> {
     posts::posts().ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
@@ -365,7 +386,7 @@ impl Lib {
         let at = all.len();
         // die gemerkten Kennungen ziehen wie Formen mit um
         all.extend(crate::toolorder::load(p).into_iter().map(|id| json!({ "toolId": id })));
-        self.merge(tool_incoming(p.file_list("tools")), "tools", "t", all, &["toolId", "restToolId", "vClearToolId", "vClearToolId2", "cutData.toolId"]);
+        self.merge(tool_incoming(p.file_list("tools")), "tools", "t", all, &["toolId", "restToolId", "vClearToolId", "vClearToolId2", "cutData.toolId", "clearCut.toolId", "clearCut2.toolId"]);
         all.drain(at..)
             .filter_map(|s| match str_of(&s, "toolId") {
                 Some("") | None => Some(Value::Null),
@@ -649,6 +670,9 @@ struct Extra {
     stock_under: Value,
     /// Laser: Quellbilder der Bild-Formen
     sources: gcodeimage::Sources,
+    /// order of the shapes by hand (ids), and marks for the toolpath list (pathlist.rs)
+    path_order: Value,
+    marks: bool,
 }
 
 /// Antwort des G-Code-Teils (RustInner in cam.ts)
@@ -775,15 +799,19 @@ impl Job<'_> {
     }
 
     fn make_with(&self, file: bool, in_post: bool) -> Result<Made, Refusal> {
-        self.make_full(file, in_post, false)
+        self.make_full(file, in_post, false, false)
     }
 
     /// Wie `make`, aber die Drehachse nicht umrechnen (generateGcodeFull mit flat – 3D-Ansicht, view3dwin.rs)
     pub(crate) fn make_flat(&self) -> Result<Made, Refusal> {
-        self.make_full(false, false, true)
+        self.make_full(false, false, true, false)
+    }
+    /// Like `make`, with a comment line in front of every step of every shape, also of those that are switched off
+    pub(crate) fn make_marked(&self) -> Result<Made, Refusal> {
+        self.make_full(false, false, false, true)
     }
 
-    fn make_full(&self, file: bool, in_post: bool, flat: bool) -> Result<Made, Refusal> {
+    fn make_full(&self, file: bool, in_post: bool, flat: bool, marks: bool) -> Result<Made, Refusal> {
         let p = self.project;
         let st = self.settings;
         let mode = p.bed_mode(p.active).to_string();
@@ -934,7 +962,7 @@ impl Job<'_> {
             Some(t) if !t.pins.is_empty() => used.iter().chain(&t.pins).cloned().collect(),
             _ => used.clone(),
         };
-        let extra = Extra { tool_order, foreign, table, stock_under: two.as_ref().map_or(Value::Null, |t| t.stock_under.clone()), sources };
+        let extra = Extra { tool_order, foreign, table, stock_under: two.as_ref().map_or(Value::Null, |t| t.stock_under.clone()), sources, path_order: p.bed_entry(p.active).and_then(|b| b.get(crate::pathlist::ORDER)).cloned().unwrap_or(Value::Null), marks };
         let inner = self.inner(&mode, &for_inner, &tools, &layers, &cuts, own.as_ref().and_then(|o| o.as_ref().ok()), &extra);
         let mut made = Made::default();
         let (mut g, sections) = match inner {
@@ -1105,7 +1133,31 @@ impl Job<'_> {
                     crate::inlaycalc::State::Ok => {}
                     crate::inlaycalc::State::Stale => made.warnings.push(self.t("gcw.inlayStale")),
                     crate::inlaycalc::State::Edited => made.warnings.push(self.t("gcw.inlayEdited")),
+                    crate::inlaycalc::State::Bit => made.warnings.push(self.t("gcw.inlayBit")),
                 }
+            }
+        }
+        // steps switched off in the toolpath list: said with every job, so that none is forgotten
+        let off = if mill && !step2 { crate::pathlist::off_names(&used, &tools.items, tools.active, self.tx) } else { vec![] };
+        if !off.is_empty() {
+            made.warnings.push(tp(self.tx, "nat.path.offNow", &[("n", off.len().to_string()), ("list", off.join(", "))]));
+        }
+        if mill && !step2 {
+            if let Some(g) = made.gcode.as_deref().filter(|_| !marks) {
+                let bits: Vec<Option<Value>> = made.section_tools.iter().map(|t| t.as_ref().and_then(|t| tools.items.get((t.0 as usize).checked_sub(1)?)).cloned()).collect();
+                // two bits with one name: on the screen, in the G-code and at the tool change nobody can tell them apart
+                let mut names: Vec<&str> = vec![];
+                for b in bits.iter().flatten() {
+                    let n = str_of(b, "name").unwrap_or("").trim();
+                    let twin = tools.items.iter().any(|t| str_of(t, "id") != str_of(b, "id") && str_of(t, "name").unwrap_or("").trim().eq_ignore_ascii_case(n));
+                    if twin && !n.is_empty() && !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+                if !names.is_empty() {
+                    made.warnings.push(tp(self.tx, "gcw.sameName", &[("names", names.join(", "))]));
+                }
+                crate::simmatview::remember_bits(g, bits);
             }
         }
         if for_laser > 0 {
@@ -1118,7 +1170,9 @@ impl Job<'_> {
             made.gcode = None;
         }
         if made.gcode.is_none() {
-            let why = if empty {
+            let why = if empty && !off.is_empty() {
+                "nat.path.allOff"
+            } else if empty {
                 "gc.noCuts"
             } else if step2 {
                 "lst.nothing"
@@ -1296,7 +1350,10 @@ impl Job<'_> {
             Some("adaptive") => "adaptive",
             _ => "linear",
         };
+        let plunge = Plunge::load(st);
         let args = json!({
+            "pathOrder": extra.path_order, "marks": extra.marks, "fastDown": plunge.fast,
+            "safeZ": if (plunge.safe - Plunge::NORMAL).abs() > 1e-6 { json!(plunge.safe) } else { Value::Null },
             "shapes": rest, "fallbackDepth": fallback_depth, "pocketStrategy": pocket_strategy, "images": images, "stockUnder": extra.stock_under,
             "lib": tools.items, "libLen": tools.items.len(), "active": tools.active,
             "toolSettings": tool_settings, "foreign": foreign, "toolTable": table,
@@ -1358,7 +1415,7 @@ impl Job<'_> {
     pub fn tools_now(&self) -> Vec<Value> {
         let mut all: Vec<Value> = self.project.beds.iter().flatten().cloned().collect();
         let mut tools = tool_lib(self.settings, self.tx);
-        tools.merge(tool_incoming(self.project.file_list("tools")), "tools", "t", &mut all, &["toolId", "restToolId", "vClearToolId", "vClearToolId2", "cutData.toolId"]);
+        tools.merge(tool_incoming(self.project.file_list("tools")), "tools", "t", &mut all, &["toolId", "restToolId", "vClearToolId", "vClearToolId2", "cutData.toolId", "clearCut.toolId", "clearCut2.toolId"]);
         tools.items
     }
 
@@ -1512,7 +1569,8 @@ mod tests {
                 Twin {
                     name: c["name"].as_str().unwrap().into(),
                     lang: c["lang"].as_str().unwrap().into(),
-                    settings: c["settings"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect(),
+                    // recorded before the bit came down fast
+                    settings: c["settings"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).chain([(Plunge::KEY.to_string(), r#"{"fast":false}"#.to_string())]).collect(),
                     project: c["project"].clone(),
                     gcode: c["gcode"].as_str().map(String::from),
                     warnings: strings("warnings"),

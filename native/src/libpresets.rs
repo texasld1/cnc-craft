@@ -140,7 +140,7 @@ pub fn laser_rows(kind: &str, watt: f64, added: &HashSet<String>, tx: &Texts) ->
                 Some(v) => {
                     let passes = num(v, "passes");
                     let more = if passes > 1.0 { format!(" · {}×", js_num(passes)) } else { String::new() };
-                    format!("{} % · {:.0} mm/min{more}", js_num(num(v, "power")), num(v, "speed"))
+                    format!("{} % · {}{more}", js_num(num(v, "power")), crate::libdata::feed_unit(num(v, "speed")))
                 }
                 None => tx.t("llib.pre.unsuited"),
             };

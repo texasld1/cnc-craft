@@ -213,6 +213,8 @@ pub enum Edit {
     FinishFeed,
     LineSide,
     MillDir,
+    /// "both": the way back only at the last depth
+    BackLast(bool),
     Lead,
     Tro,
     Flute,
@@ -327,6 +329,15 @@ pub fn apply(shapes: &mut [Value], sel: &BTreeSet<usize>, f: &Fields, e: Edit) -
                     del(s, "millDir");
                 } else {
                     put(s, "millDir", json!(v));
+                }
+            }
+        }
+        Edit::BackLast(on) => {
+            for s in sel_mut(shapes, sel) {
+                if on {
+                    put(s, "millBackLast", json!(true));
+                } else {
+                    del(s, "millBackLast");
                 }
             }
         }
@@ -778,7 +789,7 @@ fn tool_info(t: &Value, tx: &Texts) -> String {
             s.push_str(&format!(" · P{}", libdata::fmt(if p != 0.0 { p } else { 1.0 })));
         }
     }
-    s + " · " + &tx.tv("tool.info", &[("d", f("diameter")), ("z", f("stepZ")), ("f", js(libdata::num(t, "feedrate"))), ("s", js(libdata::num(t, "rpm")))])
+    s + " · " + &tx.tv("tool.info", &[("d", f("diameter")), ("z", f("stepZ")), ("f", "\u{1}".into()), ("s", js(libdata::num(t, "rpm")))]).replace("F\u{1}", &libdata::feed_text(libdata::num(t, "feedrate")))
 }
 
 // ------------------------------------------------------------------ Bausteine
@@ -1296,6 +1307,17 @@ impl App {
         if let Some(v) = row(ui, &tx.t("rp.millDir"), &dir_tip, |ui| combo(ui, "mill-dir", &f.mill_dir, &dir_opts, 110.0, true)) {
             f.mill_dir = v;
             todo.push(Edit::MillDir);
+        }
+        if f.mill_dir == "both" {
+            let last = sel.first().is_some_and(|s| s.get("millBackLast") == Some(&Value::Bool(true)));
+            let opts = [(String::new(), tx.t("rp.backAt.every")), ("last".to_string(), tx.t("rp.backAt.last"))];
+            if let Some(v) = row(ui, &tx.t("rp.backAt"), &tx.t("rp.backAtTip"), |ui| combo(ui, "back-at", if last { "last" } else { "" }, &opts, 110.0, true)) {
+                todo.push(Edit::BackLast(v == "last"));
+            }
+        }
+        // V-carve: nothing of what follows has an effect there
+        if !sel.is_empty() && sel.iter().all(|s| matches!(s.get("millingMode").and_then(Value::as_str), Some("vcarve" | "vplug"))) {
+            return;
         }
         let lead_tip = tx.t("rp.leadTip");
         if rpsect::check(ui, &tx.t("rp.leadIn"), &mut f.lead_in, true).on_hover_text(&lead_tip).changed() {

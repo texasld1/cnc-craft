@@ -246,11 +246,15 @@ pub fn act(shapes: &[Value], tg: &[usize], rows: &[RowIn], a: &Act) -> Option<Ve
     Some(ops)
 }
 
+/// parts of an inlay get their bits in the wizard only
+fn free(s: &Value) -> bool {
+    usable(s) && !crate::inlaylock::part(s)
+}
 /// „Werkzeuge zuweisen“: Formen (Auswahl, sonst alle) und wie oft jede Art vorkommt (erste + weitere Bearbeitungen)
 pub fn assign_scope(shapes: &[Value], sel: &BTreeSet<usize>) -> (Vec<usize>, bool, Vec<(String, usize)>) {
-    let chosen: Vec<usize> = sel.iter().copied().filter(|&i| shapes.get(i).is_some_and(usable)).collect();
+    let chosen: Vec<usize> = sel.iter().copied().filter(|&i| shapes.get(i).is_some_and(free)).collect();
     let has_sel = !chosen.is_empty();
-    let scope: Vec<usize> = if has_sel { chosen } else { (0..shapes.len()).filter(|&i| usable(&shapes[i])).collect() };
+    let scope: Vec<usize> = if has_sel { chosen } else { (0..shapes.len()).filter(|&i| free(&shapes[i])).collect() };
     let mut count: Vec<(String, usize)> = vec![];
     let mut add = |k: String| match count.iter_mut().find(|(x, _)| *x == k) {
         Some(c) => c.1 += 1,
@@ -534,6 +538,12 @@ impl App {
             let m = tx.tv("ops.assignDone", &[("n", n.to_string())]);
             self.refresh(false);
             self.log(m);
+            // parts of an inlay were left alone: say so
+            let whole: Vec<usize> = if has_sel { self.ed.sel.iter().copied().collect() } else { (0..self.project.shapes().len()).collect() };
+            let kept = whole.iter().filter_map(|&i| self.project.shapes().get(i)).filter(|s| usable(s) && crate::inlaylock::part(s)).count();
+            if kept > 0 {
+                self.log(self.tx.tv("nat.inlay.kept", &[("n", kept.to_string())]));
+            }
         }
     }
 }

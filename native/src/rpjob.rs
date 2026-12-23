@@ -287,6 +287,19 @@ impl App {
             settings::set_session(POCKET_FIELD, v);
         }
         let mut writes: Vec<(&str, String)> = vec![];
+        // how the bit comes down (approach.rs)
+        let mut pl = crate::gcode::Plunge::load(st);
+        if let Some(v) = check(ui, tx, "rp.fastDown", "rp.fastDownTip", pl.fast, true) {
+            pl.fast = v;
+            writes.push((crate::gcode::Plunge::KEY, pl.text()));
+        }
+        if let Some(t) = row(ui, &tx.t("rp.safeZ"), &tx.t("rp.safeZTip"), |ui| num_in(ui, "safe-z", jsmath::js_num(pl.safe), true)) {
+            let v = parse_float(&t);
+            if v.is_finite() {
+                pl.safe = v.clamp(1.0, 100.0);
+                writes.push((crate::gcode::Plunge::KEY, pl.text()));
+            }
+        }
         let (on, min) = feed_adapt(st);
         if let Some(v) = check(ui, tx, "rp.feedAdapt", "rp.feedAdaptTip", on, true) {
             writes.push(("cnc_craft_feed_adapt", json!({ "on": v, "minPct": jn(min) }).to_string()));

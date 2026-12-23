@@ -95,7 +95,9 @@ fn proj(p: vec3<f32>) -> vec2<f32> {
 fn vs(@builtin(vertex_index) vi: u32, @location(0) p0: vec3<f32>, @location(1) p1: vec3<f32>,
       @location(2) kind: u32, @location(3) depth: f32) -> VOut {
   var o: VOut;
-  let cut = kind == 1u;
+  // upper bits: colour of the bit + 1 (0 = colour by depth)
+  let bit = kind >> 8u;
+  let cut = (kind & 255u) == 1u;
   let cut_pass = vi % 12u >= 6u;
   let rapids = (u.flags & 2u) != 0u;
   if (cut != cut_pass || (!cut && !rapids)) {
@@ -119,11 +121,12 @@ fn vs(@builtin(vertex_index) vi: u32, @location(0) p0: vec3<f32>, @location(1) p
     let span = u.zr.y - u.zr.x;
     var bucket = 2;
     if (span >= 1e-6) { bucket = clamp(i32(floor((u.zr.y - depth) / span * 8.0)), 0, 7); }
+    if (bit > 0u) { bucket = i32(bit - 1u) % 8; }
     col = u.colors[bucket].rgb;
     dash = 0.0;
   } else {
     alpha = alpha * 0.7;
-    if (kind == 0u) { col = u.rapid.rgb; }
+    if ((kind & 255u) == 0u) { col = u.rapid.rgb; }
   }
   let a = proj(p0);
   let b = proj(p1);
@@ -231,10 +234,10 @@ pub fn init(rs: &egui_wgpu::RenderState) {
 const CHUNK: usize = 4 << 20;
 
 /// Bewegungen `from`.. für die Grafikkarte (höchstens `max`): Anfang, Ende, Art, Tiefe (tiefster Punkt der Bewegung)
-fn instances(p: &Program, from: usize, max: usize) -> Vec<Inst> {
+fn instances(p: &Program, bits: Option<&[u8]>, from: usize, max: usize) -> Vec<Inst> {
     let n = p.x0.len().min(p.x1.len()).min(p.y0.len()).min(p.y1.len()).min(p.z0.len()).min(p.z1.len()).min(p.kind.len());
     (from.min(n)..n.min(from.saturating_add(max)))
-        .map(|i| Inst { p0: [p.x0[i], p.y0[i], p.z0[i]], p1: [p.x1[i], p.y1[i], p.z1[i]], kind: p.kind[i] as u32, depth: p.z0[i].min(p.z1[i]) })
+        .map(|i| Inst { p0: [p.x0[i], p.y0[i], p.z0[i]], p1: [p.x1[i], p.y1[i], p.z1[i]], kind: p.kind[i] as u32 | bits.and_then(|b| b.get(i)).map_or(0, |b| (u32::from(*b) + 1) << 8), depth: p.z0[i].min(p.z1[i]) })
         .collect()
 }
 
@@ -247,6 +250,7 @@ fn part(from: u32, to: u32, start: u32, count: u32) -> Option<(u32, u32)> {
 /// Ein Bild: das Programm (hochgeladen nur, wenn es neu ist), die Lage und welche Bewegungen gefahren sind
 struct Paint {
     prog: Option<Arc<Program>>,
+    bits: Option<Arc<Vec<u8>>>,
     version: u64,
     u: Uniforms,
     /// [kommende, gefahrene] als Bereiche von Bewegungen
@@ -268,7 +272,7 @@ impl egui_wgpu::CallbackTrait for Paint {
             let chunk = ((device.limits().max_buffer_size / std::mem::size_of::<Inst>() as u64) as usize).clamp(1, CHUNK);
             g.inst.clear();
             g.chunk = chunk as u32;
-            while let Some(data) = self.prog.as_deref().map(|p| instances(p, g.inst.len() * chunk, chunk)).filter(|d| !d.is_empty()) {
+            while let Some(data) = self.prog.as_deref().map(|p| instances(p, self.bits.as_ref().map(|b| b.as_slice()), g.inst.len() * chunk, chunk)).filter(|d| !d.is_empty()) {
                 let buf = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sim3d moves"),
                     size: (data.len() * std::mem::size_of::<Inst>()) as u64,
@@ -541,6 +545,9 @@ pub struct View3d {
     pub show_rapids: bool,
     fit_pending: bool,
     prog: Option<Arc<Program>>,
+    /// colour number of the bit of every move; shown (with arrows and start points) when `ways` is on
+    bits: Option<Arc<Vec<u8>>>,
+    ways: bool,
     version: u64,
     /// Bett in mm
     bed: [f32; 2],
@@ -583,6 +590,8 @@ impl View3d {
             show_rapids,
             fit_pending: true,
             prog: None,
+            bits: None,
+            ways: false,
             version: 0,
             bed: [300.0, 300.0],
             gid: crate::mesh3d::new_id(),
@@ -596,9 +605,25 @@ impl View3d {
     /// neues Programm (oder keins): einmal hochladen, Ansicht einpassen
     pub fn set_program(&mut self, p: Option<Arc<Program>>) {
         self.prog = p;
+        self.bits = None;
         self.version += 1;
         self.fit_pending = true;
         self.stock = None;
+    }
+
+    pub fn set_bits(&mut self, b: Option<Arc<Vec<u8>>>) {
+        self.bits = b;
+        self.version += 1;
+    }
+    /// ways with the colours of the bits, arrows and start points, or by depth
+    pub fn set_ways(&mut self, on: bool) {
+        if self.ways != on {
+            self.ways = on;
+            self.version += 1;
+        }
+    }
+    pub fn ways(&self) -> bool {
+        self.ways && self.bits.is_some()
     }
 
     /// Rohteil des Programms; beim ersten Mal (neues Programm) wird neu eingepasst
@@ -760,7 +785,7 @@ impl View3d {
         let cur = sc.cur.map_or(n, |c| c.min(n)) as u32;
         let mut colors = [[0.0f32; 4]; 8];
         for (k, c) in DEPTH_COLORS.iter().enumerate() {
-            colors[k] = rgba(*c);
+            colors[k] = rgba(if self.ways() { crate::rpanel::tool_color(k) } else { *c });
         }
         let u = Uniforms {
             canvas: [size.x * ppp, size.y * ppp],
@@ -808,7 +833,10 @@ impl View3d {
             }
             axes();
         } else {
-            p.add(egui_wgpu::Callback::new_paint_callback(r, Paint { prog: Some(prog.clone()), version: self.version, u, ranges }));
+            p.add(egui_wgpu::Callback::new_paint_callback(r, Paint { prog: Some(prog.clone()), bits: self.bits.clone().filter(|_| self.ways), version: self.version, u, ranges }));
+            if let Some(b) = self.bits.as_ref().filter(|_| self.ways) {
+                crate::pathui::program_marks(&p, r, prog, b, at);
+            }
         }
         // ---- oben: halb gefahrene Bewegung, gewählte Zeile, Werkzeug ----
         if let Some(i) = sc.cur.filter(|&i| i < n) {
@@ -1003,13 +1031,13 @@ mod tests {
     #[test]
     fn upload_takes_every_move_once_with_its_depth() {
         let p = gcodesim::parse("G0 Z5\nG1 Z-2 F100\nG1 X10\n", &Default::default());
-        let v = instances(&p, 0, usize::MAX);
+        let v = instances(&p, None, 0, usize::MAX);
         assert_eq!(v.len(), p.x0.len());
         let last = v.last().unwrap();
         assert_eq!((last.p1[0], last.depth), (10.0, -2.0));
-        assert_eq!(instances(&p, 0, 1).len(), 1);
+        assert_eq!(instances(&p, None, 0, 1).len(), 1);
         // in Stücken geht keine Bewegung verloren und keine kommt doppelt
-        let parts: Vec<Inst> = (0..).map(|k| instances(&p, k * 2, 2)).take_while(|c| !c.is_empty()).flatten().collect();
+        let parts: Vec<Inst> = (0..).map(|k| instances(&p, None, k * 2, 2)).take_while(|c| !c.is_empty()).flatten().collect();
         assert_eq!(bytemuck::cast_slice::<Inst, u8>(&parts), bytemuck::cast_slice::<Inst, u8>(&v));
         assert_eq!((part(3, 9, 0, 4), part(3, 9, 4, 4), part(3, 9, 8, 4), part(3, 9, 12, 4)), (Some((3, 4)), Some((0, 4)), Some((0, 1)), None));
     }

@@ -88,6 +88,9 @@ impl App {
             "duplicateDialog" => self.dup_open(),
             "duplicate" => self.edit_run(dupwin::duplicate_once),
             "cut" => {
+                if self.inlay_ask_delete() {
+                    return true;
+                }
                 if self.ed.copy(&self.project) > 0 {
                     self.ed.delete(&mut self.project);
                     self.refresh(false);

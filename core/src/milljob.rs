@@ -262,6 +262,20 @@ fn side_path(s: &Value, mode: &str, ty: &str, tool: Option<&Value>, cut_set: boo
     (out.len() == 1 && out[0].len() >= 2).then(|| out.remove(0))
 }
 
+/// Is this step of the shape switched off in the toolpath list? "main" | "clear1" | "clear2" | "rest" | "op1" …
+pub fn is_off(s: &Value, part: &str) -> bool {
+    get(s, "pathOff").and_then(|v| v.as_array()).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(part)))
+}
+/// Can this end mill clear a flat floor? A bullnose only with a small corner radius, otherwise ridges stay between its paths
+pub fn leaves_ridges(t: &Value) -> bool {
+    let n = |k: &str| numv(get(t, k)).unwrap_or(0.0);
+    match type_of(t) {
+        "" | "endmill" | "facemill" => false,
+        "bullnose" => n("cornerR") > n("diameter") * 0.15,
+        _ => true,
+    }
+}
+
 /// Eine weitere Bearbeitung (extraOps in ops.ts, bereinigt)
 struct Op {
     kind: String,
@@ -371,6 +385,10 @@ pub(crate) fn expand_ops(shapes_in: &[Value]) -> (Vec<Value>, Vec<Option<usize>>
             set(&mut m, "restToolId", None);
             set(&mut m, "vClearToolId", None);
             set(&mut m, "vClearToolId2", None);
+            // name and switch of the toolpath list belong to one step
+            let op = format!("op{}", i + 1);
+            set(&mut m, "pathOff", is_off(s, &op).then(|| json!(["main"])));
+            set(&mut m, "pathName", get(s, "opNames").and_then(|n| get(n, &op)).cloned());
             set(&mut m, "parentChainId", None);
             set(&mut m, "ops", None);
             if let Some(d) = o.cbore_d {
@@ -820,6 +838,21 @@ pub fn run(a: &Value) -> Result<Value, String> {
                 c
             }
         };
+        // own values of the end mills that clear first: made for this bit only
+        let clear_cut = |key: &str, t: Option<usize>| -> Value {
+            let (Some(r), Some(t)) = (get(s, key).filter(|v| v.is_object()), t) else { return Value::Null };
+            let limits = json!({ "op": "resolve", "raw": json_clone(r), "tool": json_clone(lib.t(t)), "st": json_clone(st) });
+            let Ok(job) = serde_json::from_value::<cutdata::Job>(limits) else { return Value::Null };
+            let mut c = cutdata::run(&job);
+            if c.is_null() || !["feedrate", "rpm", "stepZ", "plungeFeed"].iter().all(|k| c[*k].as_f64().is_some_and(|v| v.is_finite() && v > 0.0)) {
+                return Value::Null;
+            }
+            c["label"] = json!("");
+            let list: Vec<f64> = get(r, "list").and_then(|l| l.as_array()).into_iter().flatten().filter_map(|v| numv(Some(v))).filter(|v| v.is_finite() && *v > 0.0).take(STEP_LIST_MAX).map(|v| safe_down(v, Some(lib.t(t)))).collect();
+            c["list"] = json!(list);
+            c
+        };
+        let clears = [clear_cut("clearCut", v_clear), clear_cut("clearCut2", v_clear2)];
         // Material-Profil für ein anderes Werkzeug: cam.ts nimmt die Werkzeug-Werte und sagt es
         let cut_off = if cut.is_null() && base.is_none() {
             get(s, "cutData")
@@ -980,6 +1013,31 @@ pub fn run(a: &Value) -> Result<Value, String> {
         if let Some(p) = v_clear2.and_then(pos_of) {
             o.insert("vClearTool2".into(), json!(p));
         }
+        for (k, c) in ["clearCut", "clearCut2"].iter().zip(clears) {
+            if !c.is_null() {
+                o.insert((*k).into(), c);
+            }
+        }
+        // toolpath list: switched off for now, named; only there when it is used
+        let off: Vec<&str> = ["main", "clear1", "clear2", "rest"].into_iter().filter(|k| is_off(s, k)).collect();
+        if !off.is_empty() {
+            o.insert("off".into(), json!(off));
+        }
+        let label = ascii(s_of(s, "pathName").unwrap_or("")).replace(['(', ')', ';', '@'], " ");
+        let label: String = label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        if !label.is_empty() {
+            o.insert("label".into(), json!(label));
+        }
+        // a clearing bit was chosen that leaves no flat floor, or that is not there any more
+        if (mode == "vcarve" || mode == "vplug") && bases[i].is_none() {
+            let bad = ["vClearToolId", "vClearToolId2"].iter().filter_map(|k| lib.get(get(s, k))).find(|t| leaves_ridges(lib.t(*t)));
+            if let Some(t) = bad {
+                o.insert("clearBad".into(), json!(js(get(lib.t(t), "name"))));
+            }
+        }
+        if get(s, "millBackLast") == Some(&Value::Bool(true)) {
+            o.insert("millBackLast".into(), json!(true));
+        }
         // pocket of an inlay: how deep the plug will sit in it (millgcode::mill_vtrim)
         let fit = mode == "vcarve" && s_of(s, "vArea").as_deref() == Some("fit");
         let v_start = if mode == "vplug" || fit {
@@ -1062,7 +1120,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
                 .map_or(Value::Null, |l| json!(l.iter().map(|v| js(Some(v))).collect::<Vec<_>>())),
         );
         // V-Carve: Schlichtgang in der Tiefe (letzter Gang auf die volle Tiefe, millgcode.rs `v_passes`)
-        let fa = if (mode == "pocket" || mode == "vcarve" || (sided && closed_shape)) && allow.is_finite() && allow > 0.0 {
+        let fa = if (mode == "pocket" || mode == "vcarve" || mode == "vplug" || (sided && closed_shape)) && allow.is_finite() && allow > 0.0 {
             js_min(allow, 5.0)
         } else {
             0.0
@@ -1070,8 +1128,13 @@ pub fn run(a: &Value) -> Result<Value, String> {
         o.insert("finishAllow".into(), json!(fa));
         // eigener Vorschub für den Schlichtgang (nur mit Aufmaß, sonst bleibt der Auftrag wie bisher)
         let ff = jn(get(s, "finishFeed"));
-        if fa > 0.0 && mode != "vcarve" && ff.is_finite() && ff > 0.0 {
+        if fa > 0.0 && mode != "vcarve" && mode != "vplug" && ff.is_finite() && ff > 0.0 {
             o.insert("finishFeed".into(), json!(js_min(ff, 100000.0)));
+        }
+        // the V-bit has a key of its own (inlay wizard)
+        let vf = jn(get(s, "vFinishFeed"));
+        if fa > 0.0 && (mode == "vcarve" || mode == "vplug") && vf.is_finite() && vf > 0.0 {
+            o.insert("finishFeed".into(), json!(js_min(vf, 100000.0)));
         }
         if ty == "arc" {
             for k in ["midX", "midY"] {
@@ -1262,6 +1325,17 @@ pub fn run(a: &Value) -> Result<Value, String> {
             })
             .collect();
         job["toolOrder"] = json!(order);
+    }
+    if let Some(l) = get(a, "pathOrder").and_then(Value::as_array).filter(|l| !l.is_empty()) {
+        job["pathOrder"] = json!(l.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    }
+    if let Some(z) = numv(get(a, "safeZ")).filter(|z| z.is_finite() && *z > 0.0) {
+        job["safeZ"] = json!(z);
+    }
+    for k in ["fastDown", "marks"] {
+        if get(a, k) == Some(&Value::Bool(true)) {
+            job[k] = json!(true);
+        }
     }
     Ok(json!({ "job": job, "toolIdx": tools }))
 }

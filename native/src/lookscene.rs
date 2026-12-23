@@ -116,6 +116,25 @@ impl App {
             crate::rpsect::set_open(k, true, false);
             self.st.rp_tab = s["tab"][0].as_u64().unwrap_or(1).min(2) as usize;
             self.st.rp_sub[self.st.rp_tab] = s["tab"][1].as_u64().unwrap_or(0).min(2) as usize;
+            // `row`: quick edit of this row of the toolpath list (shape|part)
+            if let Some(k) = text("row") {
+                crate::pathui::open_row(k);
+            }
+            // only this bed, large; `sel`: shapes that are selected
+            if s["near"] == true {
+                self.view.zoom_bed();
+            }
+            for i in s["sel"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_u64) {
+                self.ed.sel.insert(i as usize);
+            }
+        } else if let Some(n) = text("saveTool") {
+            // question of the tool editor on saving
+            let old = self.lib_tools().into_iter().next().unwrap_or_default();
+            let (id, mut d) = (crate::libdata::text(&old, "id").to_string(), old);
+            (d["type"], d["name"]) = (json!("ball"), json!(n));
+            self.lib.draft = Some((crate::libdata::Kind::Tools, id, d));
+            (self.lib.editing, self.lib.ask.save) = (true, Some(n.to_string()));
+            self.st.page = crate::shell::Page::Library;
         } else if text("window") == Some("cost") {
             self.cost_open();
         } else if text("window") == Some("jobcheck") {

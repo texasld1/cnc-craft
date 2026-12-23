@@ -163,6 +163,8 @@ pub struct SimTab {
     rprog: Option<crate::rules::Prog>,
     /// Fräser je Zeile (tool_sections)
     sect: Vec<i32>,
+    /// legend: bits of the program with their colours
+    bit_names: Vec<(Color32, String)>,
     /// Anfang jedes Werkzeugs (Knöpfe „voriges/nächstes Werkzeug“)
     tools: Vec<tools::ToolAt>,
     /// eben zu diesem Werkzeugwechsel gesprungen: (Zeile, Zeit der Simulation)
@@ -541,6 +543,7 @@ impl SimTab {
             breaks: Vec::new(),
             rprog: None,
             sect: Vec::new(),
+            bit_names: Vec::new(),
             tools: Vec::new(),
             tool_at: None,
             code_h: 0.0,
@@ -824,6 +827,10 @@ impl App {
         let first_note = l.prog.notes.first().filter(|_| !pd.keep).map(|n| (n.line, self.note_text(n)));
         let notes = l.prog.notes.len();
         self.sim.view.set_program(Some(l.prog.clone()));
+        let bits = mat.setup.as_ref().filter(|m| m.kind == "mill").map(|m| self.program_bits(&l.prog, &sect, &m.tools));
+        let (bits, names) = bits.map_or((None, vec![]), |b| (Some(Arc::new(b.0)), b.1));
+        self.sim.view.set_bits(bits);
+        self.sim.bit_names = names;
         let s = &mut self.sim;
         (s.rprog, s.halts, s.sect, s.tools, s.tool_at, s.mat) = (Some(rprog), halts, sect, tools, None, mat);
         s.breaks = Vec::new(); // Zeilen verschieben sich beim Bearbeiten
@@ -1029,6 +1036,7 @@ impl App {
         };
         let (mut preset, mut fit, mut example, mut measure, mut open) = (None, false, None, false, false);
         let mut rapids = self.sim.view.show_rapids;
+        let (mut ways, was_ways) = (crate::pathui::shown(), crate::pathui::shown());
         let mut machine = self.sim.show_machine;
         let now = self.sim.view.preset;
         let has_mat = self.sim.mat.carver.is_some();
@@ -1065,6 +1073,9 @@ impl App {
                     set_mat = Some(true);
                 }
                 ui.add_space(6.0);
+            }
+            if self.sim.data.is_some() && !(has_mat && show_mat) {
+                ui.checkbox(&mut ways, RichText::new(tx.t("pl.simShow")).font(small.clone()).color(MUTED)).on_hover_text(tx.t("pl.showTip"));
             }
             ui.checkbox(&mut rapids, RichText::new(tx.t("sim.showRapids")).font(small.clone()).color(MUTED));
             ui.add_space(6.0);
@@ -1105,6 +1116,9 @@ impl App {
             });
         });
         self.sim.view.show_rapids = rapids;
+        if ways != was_ways {
+            self.show_paths(ways);
+        }
         self.sim.show_machine = machine;
         self.sim.thick_text = thick;
         if thick_done {
@@ -1194,6 +1208,7 @@ impl App {
         let rig = if has_mat && spin.is_none() { self.sim_rig(now) } else { Vec::new() };
         let sc = Scene { cur: now.map(|x| x.0), tool: now.map_or([0.0; 3], |x| x.1), hi_line: self.sim.hi_line, material, spin, rig };
         let view = &mut self.sim.view;
+        view.set_ways(crate::pathui::shown());
         view.measuring &= self.sim.data.as_ref().is_some_and(|d| d.rot.is_none());
         let click = ui.scope_builder(UiBuilder::new().max_rect(r), |ui| view.ui(ui, &sc)).inner;
         match click {
@@ -1227,6 +1242,8 @@ impl App {
         }
         if has_mat {
             self.sim_mat_legend(ui, r);
+        } else if self.sim.prog().is_some() && self.sim.view.ways() {
+            crate::pathui::legend(&ui.painter_at(r), pos2(r.min.x + 12.0, r.max.y - 10.0), &self.tx, &self.sim.bit_names);
         } else if self.sim.prog().is_some() {
             sim3d::legend(ui, r, &self.tx.t("sim.legendCut"), &self.tx.t("sim.legendRapid"), &self.tx.t("sim.legendTravel"));
         } else {

@@ -948,14 +948,26 @@ pub fn unzip_json(bytes: &[u8]) -> Option<String> {
     got.into_iter().next().map(|(_, d)| String::from_utf8_lossy(&d).into_owned())
 }
 
+/// Feed for short infos: "F800" (mm/min) as in the G-code, in inches with its unit
+/// Feed with its unit: "118.1 in/min", "3000 mm/min"
+pub fn feed_unit(v: f64) -> String {
+    let inch = crate::unitfld::inch();
+    crate::units::fmt_feed(v, if inch { -1.0 } else { 0.0 }, inch)
+}
+pub fn feed_text(v: f64) -> String {
+    if crate::unitfld::inch() { feed_unit(v) } else { format!("F{}", crate::jsmath::js_num(v)) }
+}
+fn dia_text(v: f64) -> String {
+    if crate::unitfld::inch() { format!("Ø {} in", crate::units::fmt_len(v, 2.0, true)) } else { format!("Ø {} mm", fmt(v)) }
+}
 /// Kurzinfo eines Werkzeugs für die Liste (wie page_state in toolh.rs)
 pub fn tool_info(tl: &Value, tx: &Texts) -> String {
     let ty = text(tl, "type");
     let cone = CONE_TYPES.contains(&ty);
     if is_knife(tl) {
-        return format!("{} · {} · F{}", tx.t("tl.type.dragknife"), tx.tv("nat.knife.info", &[("d", fmt(num(tl, "knifeOff")))]), crate::jsmath::js_num(num(tl, "feedrate")));
+        return format!("{} · {} · {}", tx.t("tl.type.dragknife"), tx.tv("nat.knife.info", &[("d", fmt(num(tl, "knifeOff")))]), feed_text(num(tl, "feedrate")));
     }
-    let mut s = format!("{} · Ø {} mm", tx.t(&format!("tl.type.{ty}")), fmt(num(tl, "diameter")));
+    let mut s = format!("{} · {}", tx.t(&format!("tl.type.{ty}")), dia_text(num(tl, "diameter")));
     let wear = num(tl, "wearOffset");
     if wear != 0.0 && !cone && ty != "taper" && ty != "roundover" {
         let d = (num(tl, "diameter") - wear).max(0.01);
@@ -975,7 +987,7 @@ pub fn tool_info(tl: &Value, tx: &Texts) -> String {
     if !coat.is_empty() && coat != "none" {
         s.push_str(&format!(" · {}", coating_label(coat)));
     }
-    s.push_str(&format!(" · S{} · F{}", crate::jsmath::js_num(num(tl, "rpm")), crate::jsmath::js_num(num(tl, "feedrate"))));
+    s.push_str(&format!(" · S{} · {}", crate::jsmath::js_num(num(tl, "rpm")), feed_text(num(tl, "feedrate"))));
     s
 }
 /// COATING_LABEL (toolCoating.ts)

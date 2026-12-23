@@ -24,13 +24,16 @@ pub struct LibTab {
     libs: Option<Libs>,
     own: Option<Store>,
     /// gewählter Eintrag je Bibliothek
-    sel: [Option<String>; 4],
+    pub(crate) sel: [Option<String>; 4],
     /// Entwurf im Editor: Bibliothek, Kennung ("" = neu), Werte
-    draft: Option<(Kind, String, Value)>,
+    pub(crate) draft: Option<(Kind, String, Value)>,
+    /// Mill: the bit shown is unlocked for editing (toolsave.rs); question that is open, what waits for its answer
+    pub(crate) editing: bool,
+    pub(crate) ask: crate::toolsave::Ask,
     /// Namensvorschlag, solange der Name noch der Vorschlag ist (Fräser)
-    last_auto: Option<String>,
+    pub(crate) last_auto: Option<String>,
     /// Fräser: Filter nach Art ("all" oder Art), Suche, zugeklappte Gruppen
-    filter: String,
+    pub(crate) filter: String,
     search: String,
     closed: BTreeSet<String>,
     calc_res: String,
@@ -42,7 +45,7 @@ pub struct LibTab {
     ask_replace: bool,
     ask_all: bool,
     /// falsches Feld beim Speichern
-    bad: Option<&'static str>,
+    pub(crate) bad: Option<&'static str>,
     /// Laser: Text des Versatz-Felds
     scan_text: Option<String>,
     /// Einstellungen beim Laden (Drehbank-Werte für die Drehzahl-Anzeige)
@@ -251,6 +254,13 @@ pub(crate) fn today() -> (String, String) {
 }
 
 impl LibTab {
+    /// another library, after the question about unsaved changes
+    pub(crate) fn show_kind(&mut self, id: &str) {
+        self.view = KINDS.iter().copied().find(|k| k.id() == id);
+        self.bad = None;
+        self.calc_res.clear();
+        self.scan_text = None;
+    }
     /// Neu lesen beim nächsten Zeigen (das rechte Feld hat die Datei des Probestücks geändert)
     pub(crate) fn forget_cache(&mut self) {
         self.libs = None;
@@ -305,7 +315,7 @@ impl LibTab {
         }
     }
     /// Änderung der Bibliothek k in die Datei des Probestücks
-    fn keep(&mut self, k: Kind, tx: &Texts) {
+    pub(crate) fn keep(&mut self, k: Kind, tx: &Texts) {
         let (Some(l), Some(own)) = (&self.libs, &mut self.own) else { return };
         // ein zweites offenes Programm kann inzwischen geschrieben haben: nur diese Bibliothek ändern, nicht alles
         *own = Store::load();
@@ -425,6 +435,7 @@ impl App {
         self.lathe_presets(ui.ctx());
         self.mill_catalog(ui.ctx());
         self.lib_dialogs(ui.ctx(), view);
+        self.tool_questions(ui.ctx());
         self.lib_presets(ui.ctx());
     }
 
@@ -480,7 +491,11 @@ impl App {
                 p.circle_filled(pos2(lw + 9.0, br.center().y - 1.0), 3.0, SUCCESS);
             }
             let tip = if k == active { format!("{}\n{}", self.tx.t(&format!("lib.sw.tip.{}", k.id())), self.tx.t("lib.sw.activeMode")) } else { self.tx.t(&format!("lib.sw.tip.{}", k.id())) };
-            if resp.on_hover_text(tip).clicked() {
+            if resp.on_hover_text(tip).clicked() && k != view {
+                if self.tool_unsaved() {
+                    self.lib.ask.leave = Some(("view", k.id().to_string()));
+                    continue;
+                }
                 self.lib.view = Some(k);
                 self.lib.draft = None;
                 self.lib.bad = None;
@@ -757,7 +772,15 @@ impl App {
         .response
         .rect;
         self.lib.list_top = list_top;
+        // back from the question about unsaved changes: go on with what was clicked
+        let act = act.or_else(|| self.lib.ask.go.take());
         let Some((what, arg)) = act else { return used };
+        if matches!(what, "new" | "sel" | "dup" | "filter" | "mat") && self.tool_unsaved() {
+            if what != "sel" || sel.as_deref() != Some(arg.as_str()) {
+                self.lib.ask.leave = Some((what, arg));
+            }
+            return used;
+        }
         match what {
             "new" => {
                 let ty = if self.lib.filter == "all" { "endmill".to_string() } else { self.lib.filter.clone() };
@@ -1117,6 +1140,7 @@ impl App {
         if !fits {
             self.lib.draft = sel.as_ref().and_then(|s| lib.get(s)).map(|x| (k, id_of(x).to_string(), x.clone()));
             self.lib.bad = None;
+            self.lib.editing = false;
             if k == Kind::Tools {
                 let auto = self.lib.draft.as_ref().map(|d| libdata::auto_name(&d.2, &self.tx));
                 self.lib.last_auto = self.lib.draft.as_ref().and_then(|d| (Some(text(&d.2, "name").to_string()) == auto).then(|| text(&d.2, "name").to_string()));
@@ -1134,6 +1158,16 @@ impl App {
                 if let Some((_, id, d)) = &mut lib.draft {
                     let is_new = id.is_empty();
                     let can_del = !is_new && libs.is_some_and(|l| l.lib(k).items.len() > 1);
+                    // a saved bit is only shown; the way to change it stands at the top, where it is always in view
+                    let locked = k == Kind::Tools && !is_new && !lib.editing;
+                    if locked {
+                        ui.horizontal(|ui| {
+                            if theme::text_button(ui, icons, Btn::Primary, Slot::Flow(vec2(150.0, 28.0)), Some("pencil"), &tx.t("tl.edit"), true).clicked() {
+                                act = Some("edit");
+                            }
+                            small_note(ui, &tx.t("tl.viewOnly"), MUTED);
+                        });
+                    }
                     // Kopf (.tlp-edit-head h3): Symbol, Farbfeld und gespeicherter Name
                     let saved = libs.and_then(|l| l.lib(k).get(id)).cloned();
                     match k {
@@ -1154,7 +1188,11 @@ impl App {
                         Kind::Tools => {}
                     }
                     match k {
-                        Kind::Tools => tool_form(ui, d, is_new, &mut lib.last_auto, &mut lib.calc_res, libs, tx, &mut act),
+                        // a saved bit is only shown until "Edit tool" is clicked
+                        Kind::Tools => {
+                            ui.visuals_mut().disabled_alpha = 0.8;
+                            ui.add_enabled_ui(is_new || lib.editing, |ui| tool_form(ui, d, is_new, &mut lib.last_auto, &mut lib.calc_res, libs, tx, &mut act));
+                        }
                         Kind::Laser => laser_form(ui, icons, d, tx),
                         Kind::Plasma => plasma_form(ui, d, tx),
                         Kind::Lathe => lathe_form(ui, d, st_for_lathe, tx),
@@ -1178,7 +1216,7 @@ impl App {
                         Kind::Plasma => "plib.deleteTip",
                         Kind::Lathe => "lathe.remove",
                     };
-                    let mid: Option<(&str, Option<&str>, String)> = if is_new {
+                    let mid: Option<(&str, Option<&str>, String)> = if is_new || k == Kind::Tools && lib.editing {
                         Some(("cancel", None, tx.t("dlg.cancel")))
                     } else if k == Kind::Lathe {
                         Some(("dup", Some("duplicate"), tx.t("latlib.dup")))
@@ -1204,7 +1242,7 @@ impl App {
                             }
                         }
                         let label = format!("✓ {}", tx.t(if is_new { "tool.create" } else { "tool.save" }));
-                        if theme::text_button(ui, icons, Btn::Primary, Slot::Flow(vec2(unit * 2.0, 30.0)), None, &label, true).clicked() {
+                        if !locked && theme::text_button(ui, icons, Btn::Primary, Slot::Flow(vec2(unit * 2.0, 30.0)), None, &label, true).clicked() {
                             act = Some("save");
                         }
                     });
@@ -1266,6 +1304,8 @@ impl App {
                     }
                 }
             }
+            "edit" => self.lib.editing = true,
+            "save" if k == Kind::Tools && self.tool_ask_save() => {}
             "save" => self.lib_save(k),
             "all" => self.lib.ask_all = true,
             "settings" => self.lib.keep(k, &self.tx),
@@ -1274,7 +1314,7 @@ impl App {
         }
     }
 
-    fn lib_save(&mut self, k: Kind) {
+    pub(crate) fn lib_save(&mut self, k: Kind) {
         let ki = KINDS.iter().position(|x| *x == k).unwrap_or(0);
         let Some((_, id, d)) = self.lib.draft.clone() else { return };
         let mut d = d;
@@ -1815,7 +1855,7 @@ fn clip(s: &str, w: f32, ui: &egui::Ui, f: &egui::FontId) -> String {
 // ------------------------------------------------------------------ Formular-Zeilen
 
 /// Felder nur für den Editor (Werkstoff des Rechners, Text des gemessenen Ø) – gehören nicht zum Werkzeug
-fn strip_ui(d: &mut Value) {
+pub(crate) fn strip_ui(d: &mut Value) {
     if let Some(m) = d.as_object_mut() {
         m.remove("_mat");
         m.remove("_real");
@@ -2817,6 +2857,9 @@ mod tests {
         // Haken im Editor: erst im Entwurf
         t.app.lib.sel[0] = Some(id_of(&new).to_string());
         t.app.lib.draft = None;
+        // only to look at until "Edit tool" is clicked
+        click(&mut t, "Edit tool", true);
+        assert!(t.app.lib.editing);
         click(&mut t, "Steel", true);
         assert!(matches!(&t.app.lib.draft, Some((Kind::Tools, id, d)) if id == id_of(&new) && d["mats"] == json!(["alu", "brass", "steel"])), "{name} {:?}", t.app.lib.draft);
         // Kasten darunter zu und wieder auf; das Material bleibt zu sehen

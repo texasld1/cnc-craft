@@ -38,6 +38,10 @@ impl App {
                 return;
             }
         }
+        // one row per cut (pathui.rs)
+        if mode == "mill" && !self.project.laser_step() {
+            self.paths_section(ui);
+        }
         let t = self.tx.t("rp.gcode");
         rpsect::show(ui, "rp.gcode", &t, false, |ui| self.gcode_section(ui, &mode));
         // SD-Karte des Boards (sdcard.rs): nur mit einer Maschine im WLAN
@@ -181,7 +185,7 @@ impl App {
         shown
     }
 
-    fn save_gcode(&mut self) -> Shown {
+    pub(crate) fn save_gcode(&mut self) -> Shown {
         let settings = Settings::load();
         let mut shown = Shown { source: source_line(self, &settings.source), lines: vec![] };
         let name = gcode::file_name(&self.project, &self.tx);

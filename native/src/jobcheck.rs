@@ -435,7 +435,7 @@ pub fn run(i: &Input, stop: &AtomicBool, done: &AtomicU32) -> Option<Report> {
     items.push(lint);
     if i.own {
         // the wood would be spoilt for certain: the start asks first
-        let state = if warnings.iter().any(|w| i.serious.contains(w)) { State::Bad } else { State::Warn };
+        let state = if warnings.iter().any(|w| i.serious.iter().any(|s| !s.is_empty() && w.starts_with(s.as_str()))) { State::Bad } else { State::Warn };
         items.push(item("job", state, warnings.into_iter().map(|t| Note { say: Say::Text(t), line: None }).collect()));
     }
     Some(Report { items })
