@@ -5,7 +5,7 @@ use crate::{facewin, nameswin, pcwin, serialwin, shapelibwin, stripswin, App};
 use eframe::egui;
 
 /// Einträge der Extras-Tafel, die hier (nicht über `gens`) bedienbar sind
-pub const WORKS: &[&str] = &["reliefMix", "shapeLib", "surface", "strips", "dimNames", "serial", "printCut", "nest", "texture", "ridge", "moulding", "fontTest", "nodeGraph", "photoScan", "surfPattern", "samplePics"];
+pub const WORKS: &[&str] = &["reliefMix", "shapeLib", "surface", "strips", "dimNames", "serial", "printCut", "nest", "panelPlan", "texture", "ridge", "moulding", "twistRod", "fontTest", "nodeGraph", "photoScan", "surfPattern", "samplePics"];
 
 /// Zustand der Fenster
 #[derive(Default)]
@@ -23,6 +23,8 @@ pub struct ExWin {
     pub(crate) deco: crate::decowin::DecoWin,
     font: Option<crate::fonttest::FontTest>,
     pub(crate) ng: Option<crate::ngwin::NgWin>,
+    pub(crate) panel: Option<crate::panelwin::PanelWin>,
+    pub(crate) twist: Option<crate::twistwin::TwistWin>,
 }
 
 impl App {
@@ -68,6 +70,8 @@ impl App {
                 }
             }
             "nest" => self.nest_open(),
+            // Zuschnittplan (panelwin.rs): Teileliste auf Platten verteilen
+            "panelPlan" => self.panel_open(),
             // 3D-Oberflächenmuster (surfwin.rs): Höhenbild → Relief-Fenster
             "surfPattern" => self.surf_open(),
             "reliefMix" => drop(self.mix_open()),
@@ -77,6 +81,8 @@ impl App {
             "photoScan" => self.scan_open(),
             // erhabene Schrift mit Grat / Profilleiste (open_ridge / open_moulding in decoh.rs)
             "ridge" | "moulding" => self.deco_open(name),
+            // gedrehter Stab (twistwin.rs) → 3D-Fräsen an der Drehachse
+            "twistRod" => self.twist_open(),
             // Knoten-Editor (ng_open in ngw.rs)
             "nodeGraph" => self.ng_open(),
             // Schriften (font_tester_open in fonth.rs)
@@ -120,6 +126,8 @@ impl App {
     /// Fenster der Extras (jedes Bild)
     pub(crate) fn extras_windows(&mut self, ctx: &egui::Context) {
         self.nest_window(ctx);
+        self.panel_window(ctx);
+        self.twist_window(ctx);
         self.tex_window(ctx);
         self.surf_window(ctx);
         self.samples_window(ctx);

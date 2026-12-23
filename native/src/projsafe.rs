@@ -8,6 +8,7 @@
 //! Geändert heißt: der Inhalt (alle Betten und was sonst in der Datei steht) ist ein anderer als beim letzten Speichern oder
 //! Öffnen – verglichen wird eine Prüfsumme, so ist nach „Rückgängig“ bis zum gespeicherten Stand auch nichts mehr offen.
 use crate::project::{LoadError, Project, RECOVERY_PATH};
+use crate::settings::Settings;
 use crate::theme::{self, Btn, Slot, MUTED, TEXT, W};
 use crate::{store, App};
 use eframe::egui::{self, vec2, Key, RichText, ViewportCommand};
@@ -129,6 +130,18 @@ pub fn checksum(p: &Project) -> u64 {
     h.finish()
 }
 
+/// Prüfsumme mit dem, was nur in den Einstellungen steht und trotzdem in die Datei kommt: Werte der Drehbank, wenn ein Bett
+/// eine ist
+pub fn file_sum(p: &Project, st: &Settings) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    checksum(p).hash(&mut h);
+    if let Some(l) = crate::projlib::lathe_part(p, st) {
+        // noch einmal aufgeräumt: so sind Vorgaben, die nie gespeichert wurden, und dieselben Werte aus der Datei gleich
+        mix(&crate::gcode::js_roundtrip(crate::latheset::clean(&l)), &mut h);
+    }
+    h.finish()
+}
+
 /// Fenstertitel (update_title): „● name – CNC Craft x.y.z“, ohne Namen und ohne Änderung nur der Grundtitel
 pub fn title(base: &str, name: Option<&str>, dirty: bool, untitled: &str) -> String {
     let name = name.filter(|n| !n.is_empty());
@@ -189,26 +202,70 @@ fn leaf(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
+// ------------------------------------------------------------------ Mehrere Fenster
+
+const PLACES: usize = 8;
+
+/// Ordner der Sicherung dieses Programms; die Sperre geht mit ihm auf, auch bei einem Absturz
+struct Place {
+    dir: PathBuf,
+    _lock: Option<std::fs::File>,
+}
+
+fn lock_in(dir: &Path) -> Option<std::fs::File> {
+    let f = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("recovery.lock")).ok()?;
+    f.try_lock().ok().map(|_| f)
+}
+
+/// Das erste Programm nimmt den Ordner selbst, jedes weitere einen Unterordner. Liegt im Ordner keine Sicherung, holt das erste
+/// die eines abgestürzten weiteren Fensters dorthin
+fn place(base: &Path) -> Place {
+    let _ = std::fs::create_dir_all(base);
+    let more = |n: usize| base.join(format!("window-{n}"));
+    if let Some(l) = lock_in(base) {
+        for d in (2..=PLACES).map(more).filter(|d| d.join(store::RECOVERY_FILE).is_file()) {
+            if base.join(store::RECOVERY_FILE).exists() {
+                break;
+            }
+            if let Some(_free) = lock_in(&d) {
+                let _ = std::fs::rename(d.join(store::RECOVERY_FILE), base.join(store::RECOVERY_FILE));
+            }
+        }
+        return Place { dir: base.to_path_buf(), _lock: Some(l) };
+    }
+    for d in (2..=PLACES).map(more) {
+        // liegt dort eine alte Sicherung, bleibt sie für das nächste erste Programm
+        if std::fs::create_dir_all(&d).is_ok() && !d.join(store::RECOVERY_FILE).exists() {
+            if let Some(l) = lock_in(&d) {
+                return Place { dir: d, _lock: Some(l) };
+            }
+        }
+    }
+    // Sperren gehen hier nicht (manche Netzlaufwerke): wie früher
+    Place { dir: base.to_path_buf(), _lock: None }
+}
+
 // ------------------------------------------------------------------ Ablauf
 
 impl App {
-    /// Ordner der eigenen Sicherung (nie der Datenordner der App)
+    /// Ordner der eigenen Sicherung (nie der Datenordner der App). Läuft das Programm zweimal, hat jedes Fenster seine eigene
     fn safe_dir() -> Option<PathBuf> {
-        crate::userfonts::base()
+        static OWN: std::sync::OnceLock<Option<Place>> = std::sync::OnceLock::new();
+        OWN.get_or_init(|| crate::userfonts::base().map(|b| place(&b))).as_ref().map(|p| p.dir.clone())
     }
     fn safe_off(&self) -> bool {
-        self.bench.is_some() || std::env::var_os("CNC_NATIVE_BENCH").is_some() || std::env::var_os("CNC_NATIVE_SHOT").is_some()
+        self.bench.is_some() || std::env::var_os("CNC_NATIVE_BENCH").is_some() || ["CNC_NATIVE_SHOT", "CNC_NATIVE_FRAMES"].iter().any(|k| std::env::var_os(k).is_some())
     }
 
     /// jetzt genau nachsehen (vor Entscheidungen)
     pub(crate) fn dirty_now(&mut self) -> bool {
-        self.safe.sum = checksum(&self.project);
+        self.safe.sum = file_sum(&self.project, &Settings::load());
         self.safe.dirty = self.safe.started && self.safe.base != Some(self.safe.sum);
         self.safe.dirty
     }
     /// gespeichert oder frisch geöffnet
     fn mark_clean(&mut self) {
-        self.safe.sum = checksum(&self.project);
+        self.safe.sum = file_sum(&self.project, &Settings::load());
         self.safe.base = Some(self.safe.sum);
         self.safe.dirty = false;
     }
@@ -380,6 +437,9 @@ impl App {
             self.safe.started = true;
             self.mark_clean();
             self.safe.recover = Self::safe_dir().and_then(|d| store::read_recovery(&d));
+            if let Some(p) = crate::natstore::damaged() {
+                self.log(self.tx.tv("nat.lib.damaged", &[("p", p.display().to_string())]));
+            }
             quit_item_closes_the_window();
         }
         // arbeitet noch eine Maschine, kommt zuerst deren Frage (quit_check in slots.rs); danach wird erneut geschlossen
@@ -625,6 +685,30 @@ mod tests {
     }
     const P: &str = r#"{"format":"cnc-craft-project","version":1,"saved":"x","bed":{"w":300,"h":200},"shapes":[{"id":"a","type":"rect","x":0,"y":0,"w":10,"h":10},{"id":"b","type":"circle","x":5,"y":5,"w":3,"h":3}],"beds":[{"name":"","done":false,"n":1,"mode":"mill"},{"name":"","done":false,"n":1,"mode":"laser"}],"activeBed":0,"nodeGraph":{"n":1}}"#;
 
+    /// Zweimal offen: jedes Programm hat seine eigene Sicherung; die eines abgestürzten zweiten findet das nächste erste
+    #[test]
+    fn two_programs_never_share_a_backup() {
+        let d = std::env::temp_dir().join(format!("cnc-native-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let one = place(&d);
+        let two = place(&d);
+        let three = place(&d);
+        assert_eq!(one.dir, d);
+        assert_eq!((two.dir.clone(), three.dir.clone()), (d.join("window-2"), d.join("window-3")));
+        store::write_recovery(&two.dir, "two").unwrap();
+        // Fenster 2 arbeitet noch: seine Sicherung bleibt ihm
+        drop(one);
+        let again = place(&d);
+        assert_eq!(again.dir, d);
+        assert!(store::read_recovery(&d).is_none() && store::read_recovery(&two.dir).is_some());
+        // abgestürzt (Sperre weg, Sicherung liegt noch da): das nächste Programm fragt danach
+        drop((again, two));
+        let next = place(&d);
+        assert_eq!(store::read_recovery(&next.dir).map(|r| r.0).as_deref(), Some("two"));
+        drop((next, three));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn only_real_changes_count() {
         let p = Project::parse(P).ok().unwrap();
@@ -658,6 +742,25 @@ mod tests {
         e.set_bed_field(0, "name", Some(json!("")));
         assert_eq!(checksum(&e), c0);
         assert!(!changed(&|q| q.beds[1][0]["x"] = json!(5.0)));
+    }
+
+    #[test]
+    fn lathe_values_count_only_with_a_lathe_bed() {
+        let st = |d: f64| Settings::from_map([(crate::lathewin::KEY.to_string(), json!({ "job": { "stockD": d } }).to_string())].into_iter().collect());
+        let mut p = Project::parse(P).ok().unwrap();
+        assert_eq!(file_sum(&p, &st(30.0)), file_sum(&p, &st(31.0)));
+        p.set_bed_field(1, "mode", Some(json!("lathe")));
+        assert_ne!(file_sum(&p, &st(30.0)), file_sum(&p, &st(31.0)));
+        assert_eq!(file_sum(&p, &st(30.0)), file_sum(&p, &st(30.0)));
+        // noch nie etwas eingestellt und die Vorgabe gespeichert: dasselbe
+        let empty = Settings::from_map(Default::default());
+        let full = Settings::from_map([(crate::lathewin::KEY.to_string(), crate::latheset::clean(&Value::Null).to_string())].into_iter().collect());
+        assert_eq!(file_sum(&p, &empty), file_sum(&p, &full));
+        // Dreh-Fenster nur geöffnet und geschlossen: auch
+        let mut lt = crate::lathewin::Lt::open(&empty, &crate::texts::Texts::new("en"));
+        lt.close_clean();
+        let closed = Settings::from_map([(crate::lathewin::KEY.to_string(), lt.stored())].into_iter().collect());
+        assert_eq!(file_sum(&p, &empty), file_sum(&p, &closed));
     }
 
     #[test]

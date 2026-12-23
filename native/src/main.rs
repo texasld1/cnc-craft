@@ -258,6 +258,11 @@ mod cutorder;
 #[path = "../../core/src/cutplan.rs"]
 #[allow(dead_code)]
 mod cutplan;
+#[path = "../../core/src/panelplan.rs"]
+mod panelplan;
+#[path = "../../core/src/panelpage.rs"]
+mod panelpage;
+mod panelwin;
 #[path = "../../core/src/feedadapt.rs"]
 #[allow(dead_code)]
 mod feedadapt;
@@ -394,6 +399,10 @@ mod lathe3d;
 #[path = "../../core/src/fusiontools.rs"]
 #[allow(dead_code)]
 mod fusiontools;
+#[path = "../../core/src/sqliteread.rs"]
+mod sqliteread;
+#[path = "../../core/src/vectrictools.rs"]
+mod vectrictools;
 #[path = "../../core/src/zipread.rs"]
 #[allow(dead_code)]
 mod zipread;
@@ -495,6 +504,8 @@ mod photovcarve;
 mod facing;
 mod photocalc;
 mod photowin;
+mod reliefbrush;
+mod reliefbrushui;
 mod reliefcam;
 mod reliefform;
 mod reliefmix;
@@ -512,6 +523,8 @@ mod stlslice;
 #[path = "../../core/src/meshimport.rs"]
 #[allow(dead_code)]
 mod meshimport;
+#[path = "../../core/src/meshmore.rs"]
+mod meshmore;
 #[path = "../../core/src/stlshade.rs"]
 #[allow(dead_code)]
 mod stlshade;
@@ -557,6 +570,10 @@ mod meshfold;
 // Deko-Aufsteller (Silhouette mit Lasche im Sockel)
 #[path = "../../core/src/standee.rs"]
 mod standee;
+// gedrehter Stab (Seil, Rillen, Vieleck, Stern) als 3D-Modell: Rechnung, Fenster twistwin.rs
+#[path = "../../core/src/twistrod.rs"]
+mod twistrod;
+mod twistwin;
 // Lamellen-Wand (Wandverkleidung aus geformten Lamellen auf einer Rückwand)
 #[path = "../../core/src/slatwall.rs"]
 mod slatwall;
@@ -676,6 +693,7 @@ mod headmark;
 mod press;
 mod linelook;
 mod startpage;
+mod touchwin;
 mod toolview;
 // Platine fräsen (pcbcore.rs, pcbwin.rs): Lesen, Platine, Isolationsbahnen – dieselben Rechnungen wie die App
 #[path = "../../core/src/pcbparse.rs"]
@@ -1108,6 +1126,9 @@ fn program_icon(exe: &std::path::Path) -> egui::IconData {
 
 fn window_look(v: egui::ViewportBuilder) -> egui::ViewportBuilder {
     let v = v.with_icon(program_icon(&std::env::current_exe().unwrap_or_default()));
+    // Bilder für Webseite und README (tools/website/shots.py): immer auf dem Hauptbildschirm, sonst hängt ihre Größe davon ab,
+    // auf welchem Bildschirm sich das Fenster gerade öffnet
+    let v = if std::env::var_os("CNC_NATIVE_SHOT").is_some() { v.with_position([40.0, 40.0]) } else { v };
     // Linux: so findet der Schreibtisch den Menü-Eintrag zum Fenster (StartupWMClass im Paket) und damit das Symbol
     if cfg!(target_os = "linux") { v.with_app_id(updater::flatpak().unwrap_or_else(|| "cnc-craft".into())) } else { v }
 }
@@ -1116,7 +1137,11 @@ fn window_look(v: egui::ViewportBuilder) -> egui::ViewportBuilder {
 #[global_allocator]
 static MEMORY: memback::Memory = memback::Memory;
 
+/// Start des Programms (nur zum Messen, pagelook.rs)
+pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() -> eframe::Result {
+    let _ = START.set(std::time::Instant::now());
     // Brücke für Claude: kein Fenster, nur stdin/stdout (mcpbridge.rs)
     if std::env::args().nth(1).as_deref() == Some("--mcp") {
         mcpbridge::run();
@@ -1233,6 +1258,8 @@ struct App {
     ins_ask: Option<insertproj::Ask>,
     /// Fenster der Extras-Tafel (extras.rs)
     ex: extras::ExWin,
+    /// Ansicht für Touch-Bildschirme (touchwin.rs)
+    touch: touchwin::Touch,
     /// Fenster „Zeichen-Ebenen“
     lay: layerwin::LayerWin,
     /// Maschinen-Assistent, gemerkte Maschine, Seite „Programm“ (mwizwin.rs, progset.rs)
@@ -1339,6 +1366,7 @@ impl App {
             a2: a2::A2::new(),
             ins_ask: None,
             ex: extras::ExWin::default(),
+            touch: touchwin::Touch::default(),
             lay: layerwin::LayerWin::default(),
             mset: mwizwin::MachSet::default(),
             a9: a9::A9::default(),
@@ -1627,6 +1655,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.touch_zoom(&ctx);
         theme::set_middle(&ctx);
         calcnum::tab_selects(&ctx);
         viewcube::set_labels(&ctx, &self.tx);
@@ -1664,7 +1693,7 @@ impl eframe::App for App {
                 self.import_path(p);
             }
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.shell(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| if self.touch.on { self.touch_page(ui) } else { self.shell(ui) });
         self.slots_frame(&ctx);
         let mode = self.project.bed_mode(self.project.active).to_string();
         let gctx = gearwin::Ctx { mill: !matches!(mode.as_str(), "laser" | "plasma" | "plotter"), tool: None, mode: mode.clone() };
@@ -1742,6 +1771,7 @@ impl eframe::App for App {
         self.a2_windows(&ctx);
         self.bench_step(&ctx, frame);
         self.look_shot(&ctx);
+        self.look_frames(&ctx, frame);
     }
 
     /// Lage der Fenster nicht über den Neustart merken: sie gehen wie in der App in der Mitte auf

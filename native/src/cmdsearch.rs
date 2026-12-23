@@ -19,11 +19,11 @@ pub const CMDS: &[&str] = &[
     "rotateLeft", "rotateRight", "mirrorH", "mirrorV", "shear", "scaleRef", "stretch", "alignLeft", "alignCenterH", "alignRight", "alignTop", "alignCenterV",
     "alignBottom", "distributeH", "distributeV", "zoomFit", "extrude", "boxgen", "shapeBox", "foldBox", "birdhouse", "candyHolder", "shelf", "divider", "nameGen",
     "ornament", "family", "letterTopper", "wordTiles", "birth", "shadowBox", "layerOrnament", "slotOrnament", "standee", "slatWall", "mandala", "puzzle", "keychain", "frame", "gear", "hinge", "joint",
-    "scale", "vent", "holePatterns", "own", "qrCode", "label", "nest", "strips", "surface", "shapeLib", "serial", "dimNames", "nodeGraph", "printCut", "photoScan", "samplePics", "fontTest", "texture", "surfPattern", "ridge",
-    "moulding", "materialTest", "testCard", "view3d", "stlExport",
+    "scale", "vent", "holePatterns", "own", "qrCode", "label", "nest", "panelPlan", "strips", "surface", "shapeLib", "serial", "dimNames", "nodeGraph", "printCut", "photoScan", "samplePics", "fontTest", "texture", "surfPattern", "ridge",
+    "moulding", "twistRod", "materialTest", "testCard", "view3d", "stlExport",
 ];
 /// Wichtige Knöpfe außerhalb der Leisten (EXTRAS in cmdkw.rs): Aktion, Text
-pub const EXTRAS: [(&str, &str); 15] = [
+pub const EXTRAS: [(&str, &str); 16] = [
     ("x:handbook", "hb.title"),
     ("placeFree", "stock.placeTip"),
     ("x:toMachine", "rp.toMachine"),
@@ -34,6 +34,7 @@ pub const EXTRAS: [(&str, &str); 15] = [
     ("x:loadGcode", "rp.loadGcode"),
     ("x:machines", "mw.open"),
     ("x:sdcard", "sd.open"),
+    ("x:touch", "touch.open"),
     ("page:sim", "nav.sim"),
     ("page:library", "nav.library"),
     ("x:calibrate", "nav.calibrate"),

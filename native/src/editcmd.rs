@@ -1026,6 +1026,7 @@ pub fn make_copies(source: &[Value], seed: &mut u64) -> Vec<Value> {
             o.insert("id".into(), new_id(seed).into());
             o.shift_remove("ngOut"); // Kopie gehört nicht mehr zum Ergebnis des Knotengraphen
             o.shift_remove("from3d");
+            o.shift_remove("inlay"); // a copy is not part of the linked inlay
             if let Some(g) = o.get_mut("gen").filter(|g| g.is_object()) {
                 let gid = g["id"].clone();
                 let k = match gens.iter().find(|(a, _)| *a == gid) {
@@ -1071,6 +1072,9 @@ pub fn make_copies(source: &[Value], seed: &mut u64) -> Vec<Value> {
             }
         }
     }
+    // Schritte eines 3D-Körpers gehören zu den Kopien, sonst stünde der Körper der Vorlage doppelt da
+    let to = |id: &str| map.iter().find(|(a, _)| a.as_str() == Some(id)).and_then(|(_, b)| b.as_str()).map(String::from);
+    crate::bodywin::rebind(&mut out, &to, &mut || new_id(seed));
     crate::patterns::recopy(source, &mut out, seed);
     out
 }

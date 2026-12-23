@@ -719,3 +719,10 @@ fn split_parts_and_center_fix() {
     let mut ed = ed_with(&[0]);
     assert_eq!(keys(&run(&mut p, &mut ed, |s, sel, _| center_fix(s, sel)).0), ["dims.needTwo"]);
 }
+
+#[test]
+fn a_copy_does_not_belong_to_the_linked_inlay() {
+    let src = [json!({ "id": "a", "type": "rect", "x": 0, "y": 0, "w": 10, "h": 10, "inlay": { "id": "i1", "part": "f" } })];
+    let out = make_copies(&src, &mut 5);
+    assert!(out[0].get("inlay").is_none() && src[0].get("inlay").is_some());
+}

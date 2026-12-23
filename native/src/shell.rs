@@ -49,8 +49,8 @@ const GENERATORS: Board = &[
     ("tech", TEAL, &["gear", "hinge", "joint", "scale", "vent", "holePatterns", "own", "qrCode", "label"]),
 ];
 const EXTRAS: Board = &[
-    ("prep", ORANGE, &["nest", "strips", "surface", "shapeLib", "serial", "dimNames", "nodeGraph", "printCut", "photoScan", "samplePics", "fontTest"]),
-    ("ornate", ACCENT, &["texture", "surfPattern", "ridge", "moulding"]),
+    ("prep", ORANGE, &["nest", "panelPlan", "strips", "surface", "shapeLib", "serial", "dimNames", "nodeGraph", "printCut", "photoScan", "samplePics", "fontTest"]),
+    ("ornate", ACCENT, &["texture", "surfPattern", "ridge", "moulding", "twistRod"]),
     ("check", PINK, &["materialTest", "testCard", "view3d", "stlExport"]),
 ];
 pub(crate) const EDIT: Board = &[
@@ -1592,6 +1592,9 @@ impl App {
             todo.push("paste");
         }
         for t in todo {
+            if matches!(t, "undo" | "redo") && self.mix_step(t == "undo") {
+                continue;
+            }
             if (t == "delete" || t == "enter") && (self.cv_key(t) || self.con_key(t) || self.ms_key(t)) {
                 continue;
             }

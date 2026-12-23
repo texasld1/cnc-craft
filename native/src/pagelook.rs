@@ -632,6 +632,10 @@ impl App {
             // „lib.alu“: dazu das Fenster „Gängige Fräser“ für dieses Material
             "lib" => {
                 self.st.page = crate::shell::Page::Library;
+                // Werkzeugliste einlesen: Pfad in CNC_NATIVE_FILE
+                if b == "import" {
+                    return self.lib_import_file(vec![crate::libdata::Kind::Tools], &std::path::PathBuf::from(std::env::var_os("CNC_NATIVE_FILE").unwrap_or_default()));
+                }
                 self.lib.look_catalog(b);
             }
             "setup" => {
@@ -669,6 +673,10 @@ impl App {
             // Fenster „3D-Fräsen“ mit dem STL aus CNC_NATIVE_MODEL; „cut“: gleich mit Ausschneiden rechnen,
             // „form“: unterste Felder zeigen, „outline“: Umriss in die Zeichnung und Fenster zu
             "cam3d" => self.look_cam3d(b),
+            // gedrehter Stab; „mill“ = im 3D-Fräsen gerechnet
+            "twist" => self.look_twist(b),
+            // Ansicht für Touch-Bildschirme (touchwin.rs)
+            "touch" => self.look_touch(),
             // Fenster eines Befehls (nur Öffnen; verbunden ist beim Start nichts)
             "cmd" if !b.is_empty() => self.command(b),
             // „sim.iso“/„sim.top“: Blickrichtung; CNC_NATIVE_MACHINE=0: ohne Maschine; CNC_NATIVE_MATERIAL=0: nur Bahnen; CNC_NATIVE_TIME=Sekunden: Stelle des Ablaufs
@@ -689,7 +697,42 @@ impl App {
                 }
             }
             "machines" => self.mw_open(false),
+            // eine Datei wie hineingezogen: Pfad in CNC_NATIVE_FILE
+            "file" => {
+                if let Some(p) = std::env::var_os("CNC_NATIVE_FILE") {
+                    self.import_path(p.into());
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// `CNC_NATIVE_FRAMES=200`: so viele Bilder ohne Pause zeichnen, dann melden, wie lange sie gebraucht haben, und enden.
+    /// Zusammen mit `CNC_NATIVE_SHOW` und einer Datei: wie schwer ist diese Seite mit diesem Projekt?
+    pub fn look_frames(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        type Seen = (Vec<f32>, Option<f32>);
+        static WANT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new((Vec::new(), None));
+        let want = *WANT.get_or_init(|| std::env::var("CNC_NATIVE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if want == 0 {
+            return;
+        }
+        ctx.request_repaint();
+        let mut s = SEEN.lock().unwrap();
+        let up = crate::START.get().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+        s.1.get_or_insert(up);
+        if let Some(c) = frame.info().cpu_usage {
+            s.0.push(c * 1000.0);
+        }
+        // die ersten Bilder (Schriften, Symbole) zählen einzeln
+        const WARM: usize = 40;
+        if s.0.len() >= want + WARM {
+            let first = s.0[..WARM].iter().copied().fold(0.0, f32::max);
+            let mut v = s.0.split_off(WARM);
+            v.sort_by(f32::total_cmp);
+            let at = |q: f32| v[((v.len() - 1) as f32 * q) as usize];
+            println!("frames: first ui {:.0} ms after start, slowest at start {first:.1} ms, then median {:.2} ms, 95 % {:.2} ms, max {:.2} ms", s.1.unwrap_or(0.0), at(0.5), at(0.95), at(1.0));
+            std::process::exit(0);
         }
     }
 
