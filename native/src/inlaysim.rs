@@ -107,7 +107,8 @@ pub fn board_text(st: &Settings, bed: usize, [x, y, w, h, t]: [f64; 5]) -> Optio
 fn mill(p: &Project, st: &Settings, tx: &Texts, plate: [f64; 5]) -> Result<Piece, String> {
     let job = Job { project: p, settings: st, tx, grbl: None };
     let made = job.make().map_err(|r| r.what(tx))?;
-    let tools = job.tools_mill();
+    // all bits, a drag knife too: the numbers of the sections count through the whole library
+    let tools = job.tools_now();
     let Some(gcode) = made.gcode else { return Err(made.none) };
     let prog = crate::gcodesim::parse(&gcode, &crate::simtab::options());
     let time = prog.total_time;
@@ -191,7 +192,7 @@ pub fn run(p: &Project, st: &Settings, tx: &Texts, set: &Set, female: usize, src
     p.beds[female] = art.clone();
     let (fb, mb) = ([set.fx, set.fy, set.fw, set.fh, set.ft], [0.0, 0.0, set.mw, set.mh, set.mt]);
     with_board(&mut st, female, fb);
-    let tools_all = Job { project: &p, settings: &st, tx, grbl: None }.tools_mill();
+    let tools_all = Job { project: &p, settings: &st, tx, grbl: None }.tools_now();
     let whole = |p: &mut Project, st: &Settings, piece: &mut Piece, cut: &[Value]| {
         if cut.is_empty() {
             return;
@@ -515,6 +516,29 @@ mod tests {
         let bits = crate::simmatview::carve_tools(&lines, &twin, Some(0), &[]);
         // (no flat clearing bit: the V-bit does it alone)
         assert_eq!(bits.iter().flatten().map(|b| (b["id"].as_str().unwrap(), b["angle"].as_f64())).collect::<Vec<_>>(), [("v60", Some(60.0))]);
+    }
+
+    /// a drag knife in front of the bits must not move their numbers: the V-bit stays the V-bit in the pictures and in the fit
+    #[test]
+    fn a_drag_knife_in_the_library_changes_nothing() {
+        let mut t = tools();
+        t.insert(0, json!({ "id": "kn", "name": "Knife", "type": "dragknife", "diameter": 1, "knifeOff": 0.25, "feedrate": 1000 }));
+        let mut st = settings();
+        st.set("cnc_craft_tool_library", json!(t).to_string());
+        let s = Set { clear_tool2: "em3".into(), ..set() };
+        let (a, b) = std::thread::scope(|x| {
+            let a = x.spawn(|| fit(&s));
+            let b = run(&project(artwork()), &st, &Texts::new("en"), &s, 0, &(0..4).collect(), &t).unwrap_or_else(|e| panic!("{e}"));
+            (a.join().unwrap(), b)
+        });
+        for (x, y) in [(&a.female, &b.female), (&a.male, &b.male)] {
+            let names = |p: &Piece| p.bits.iter().map(|b| b.1.clone()).collect::<Vec<_>>();
+            assert_eq!(names(x), names(y));
+            assert!(names(y).contains(&"Bit v60".to_string()) && x.field.h == y.field.h);
+        }
+        // the clearing bit goes past the edge of the board on purpose
+        assert!(!b.male.warnings.iter().any(|w| w.contains("beyond the material")), "{:?}", b.male.warnings);
+        assert!(b.fits() && a.overlap == b.overlap);
     }
 
     #[test]

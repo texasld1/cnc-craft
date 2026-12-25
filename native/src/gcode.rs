@@ -997,6 +997,8 @@ impl Job<'_> {
         let fit = plate_own.map(|pl| {
             let boxes: Vec<Value> = used
                 .iter()
+                // the outline around an inlay plug goes past the edge on purpose, so that no wood stays there
+                .filter(|s| crate::inlaycalc::tag_of(s).is_none_or(|t| t.1 != "b"))
                 .filter_map(|s| shapes::shape_bounds(s))
                 .map(|b| json!({ "x0": b.min_x / MM_TO_PX, "y0": b.min_y / MM_TO_PX, "x1": b.max_x / MM_TO_PX, "y1": b.max_y / MM_TO_PX }))
                 .collect();

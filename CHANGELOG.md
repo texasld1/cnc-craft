@@ -38,6 +38,8 @@
 - The watched folder is read in the background, so a slow network drive no longer makes the window (and with it Stop) wait.
 
 **Fixed**
+- **Inlay wizard: right bits on the review page with a drag knife in the library.** Every bit after the drag knife was taken for the next one, so the pictures, the cross-section and the test fit could show straight walls instead of sloped ones. The G-code was not affected.
+- Inlay plug: no more warning that the outline around it reaches beyond the material. It does so on purpose, so that no wood stays at the edges.
 - **Inlay: no more posts at the corners of the plug.** The clearing bit now goes past the edges and corners of the board, so that no wood stays there.
 - **"Beyond the work area" only when it is true.** A job that fits on the bed and merely starts half a bit before the zero point gets a plain note with the distance. The check of the machine limits at the start is unchanged.
 - **Simulation of an inlay uses its own boards.** The size of the boards now comes from the inlay, not from a plate stored on this computer.
